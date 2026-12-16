@@ -1,0 +1,23 @@
+FROM ghcr.io/astral-sh/uv:latest AS uvbin
+
+FROM node:24-bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    ca-certificates \
+    curl \
+    git \
+    python3 \
+    python3-venv \
+  && rm -rf /var/lib/apt/lists/*
+
+COPY --from=uvbin /uv /uvx /usr/local/bin/
+
+RUN npm install -g @earendil-works/pi-coding-agent
+
+RUN useradd -m -s /bin/bash tester
+USER tester
+WORKDIR /home/tester
+ENV HOME=/home/tester
+ENV SHELL=/bin/bash
+ENV PATH="/home/tester/.local/bin:${PATH}"
