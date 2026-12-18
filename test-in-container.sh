@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end isolated container test for Pi Optimized Stack.
-# Runs the REAL install.sh (all 8 npm packages, universal skills, graphifyy CLI,
-# smart settings merge, shell env wiring) and restore.sh --full inside a disposable
-# Podman/Docker container with this repo mounted READ-ONLY (:ro).
+# Runs the REAL install.sh (all 7 npm packages, universal skills, graphifyy CLI,
+# smart settings merge, degoog web-search.json wiring) and restore.sh --full
+# inside a disposable Podman/Docker container with this repo mounted READ-ONLY (:ro).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -33,7 +33,6 @@ echo "==> Running full isolated install + verification + restore test..."
     printf "FRIEND ORIGINAL AGENTS NOTES\n" > "$HOME/.pi/agent/AGENTS.md"
     printf "FRIEND OLD GRAPHIFY SKILL\n" > "$HOME/.pi/agent/skills/graphify/SKILL.md"
     printf "{\"defaultMode\":\"full\"}\n" > "$HOME/.config/ponytail/config.json"
-    printf "# friend bashrc\nexport EDITOR=vim\n" > "$HOME/.bashrc"
     cat <<EOF > "$HOME/.pi/agent/settings.json"
 {
   "defaultProvider": "anthropic",
@@ -47,6 +46,12 @@ echo "==> Running full isolated install + verification + restore test..."
 EOF
 
     echo "--- [2/5] Running REAL /stack/install.sh (full packages + skills + graphifyy + degoog web-search.json) ---"
+    /stack/install.sh --yes --auto-degoog --dry-run
+    /stack/install.sh --yes --degoog-url http://127.0.0.1:4444 --skip-packages --skip-skills --skip-graphify >/dev/null
+    grep -q "\"127.0.0.1/32\"" "$HOME/.pi/agent/web-search.json" && echo "OK: loopback degoog SSRF range wired"
+    /stack/restore.sh --yes >/dev/null
+    rm -rf "$HOME/.pi/agent/backups"/pi-stack-preinstall-*
+
     /stack/install.sh --yes --degoog-url http://10.0.0.5:4444
 
     echo "--- [3/5] Verifying installed stack ---"
@@ -128,7 +133,6 @@ EOF
     grep -qxF "FRIEND ORIGINAL AGENTS NOTES" "$HOME/.pi/agent/AGENTS.md" && echo "OK: AGENTS.md restored"
     grep -qxF "FRIEND OLD GRAPHIFY SKILL" "$HOME/.pi/agent/skills/graphify/SKILL.md" && echo "OK: old graphify skill restored"
     grep -q "\"defaultMode\":\"full\"" "$HOME/.config/ponytail/config.json" && echo "OK: ponytail config restored"
-    grep -q "export EDITOR=vim" "$HOME/.bashrc" && ! grep -q "pi-stack env" "$HOME/.bashrc" && echo "OK: .bashrc restored cleanly"
     test ! -e "$HOME/.pi/agent/APPEND_SYSTEM.md" && echo "OK: APPEND_SYSTEM.md removed"
     test ! -e "$HOME/.pi/agent/web-search.json" && echo "OK: web-search.json removed"
     test ! -e "$HOME/.pi/agent/extensions" && echo "OK: extensions dir removed"

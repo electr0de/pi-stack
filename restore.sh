@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pi Optimized Stack Restore / Rollback Script
 # Restores your exact pre-install Pi config, agents, extensions, skills, Ponytail config,
-# shell env block, and (with --full) removes newly added packages, skills, graphifyy, and SearXNG container.
+# web-search.json, and (with --full) removes newly added packages, skills, graphifyy, and local degoog stack.
 set -euo pipefail
 
 PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
@@ -26,7 +26,7 @@ If backup_dir is omitted, restores from the most recent backup.
 Options:
   --remove-packages   Also `pi remove` npm packages newly installed by install.sh
   --remove-skills     Also remove universal skills (impeccable/deep-research) newly installed by install.sh
-  --remove-extras     Also uninstall newly added graphifyy CLI and stop local SearXNG container if started
+  --remove-extras     Also uninstall newly added graphifyy CLI and stop/remove local degoog stack if started
   --full              Equivalent to --remove-packages --remove-skills --remove-extras
   -y, --yes           Skip confirmation prompt
   -h, --help          Show this help message
@@ -104,6 +104,19 @@ if [ "$REMOVE_PACKAGES" -eq 1 ] && [ -f "$BACKUP_DIR/added-packages.json" ]; the
   ' "$BACKUP_DIR/added-packages.json")
 fi
 
+# Stop local degoog stack started by install.sh BEFORE restore_item handles ~/.pi/agent/degoog
+if [ "$REMOVE_EXTRAS" -eq 1 ] && [ -f "$BACKUP_DIR/started-degoog.txt" ] && [ "$(cat "$BACKUP_DIR/started-degoog.txt")" = "1" ]; then
+  DEGOOG_COMPOSE_DIR="$PI_AGENT_DIR/degoog"
+  if [ -d "$DEGOOG_COMPOSE_DIR" ]; then
+    if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+      (cd "$DEGOOG_COMPOSE_DIR" && docker compose down -v) && ok "Stopped local degoog stack (docker)" || true
+    elif command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
+      (cd "$DEGOOG_COMPOSE_DIR" && podman compose down -v) && ok "Stopped local degoog stack (podman)" || true
+    fi
+    rm -rf "$DEGOOG_COMPOSE_DIR"
+  fi
+fi
+
 info "Restoring backed-up files and directories..."
 restore_item "pi/settings.json" "$PI_AGENT_DIR/settings.json"
 if [ -f "$BACKUP_DIR/web-search-cfg-path.txt" ]; then
@@ -117,25 +130,13 @@ restore_item "pi/extensions" "$PI_AGENT_DIR/extensions"
 restore_item "pi/skills" "$PI_AGENT_DIR/skills"
 restore_item "ponytail/config.json" "$PONYTAIL_CFG"
 
-# Cleanly remove only the delimited pi-stack env block from shell rc (preserves later edits!)
-if [ -f "$BACKUP_DIR/shell-rc-path.txt" ]; then
-  SHELL_RC="$(cat "$BACKUP_DIR/shell-rc-path.txt")"
-  if [ -f "$SHELL_RC" ]; then
-    if ! existed "shell/rc"; then
-      rm -f "$SHELL_RC"
-      ok "Removed $SHELL_RC (did not exist before install)"
-    else
-      node -e '
-        const fs = require("fs");
-        const p = process.argv[1];
-        const re = /\n?# >>> pi-stack env >>>[\s\S]*?# <<< pi-stack env <<<\n?/g;
-        let s = fs.readFileSync(p, "utf8").replace(re, "\n");
-        s = s.replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n");
-        fs.writeFileSync(p, s);
-      ' "$SHELL_RC"
-      ok "Removed pi-stack env block from $SHELL_RC"
-    fi
+# Only restore/remove pi/degoog if install.sh started one OR a pre-existing directory was backed up
+if [ -f "$BACKUP_DIR/started-degoog.txt" ] && [ "$(cat "$BACKUP_DIR/started-degoog.txt")" = "1" ]; then
+  if existed "pi/degoog"; then
+    restore_item "pi/degoog" "$PI_AGENT_DIR/degoog"
   fi
+elif existed "pi/degoog"; then
+  restore_item "pi/degoog" "$PI_AGENT_DIR/degoog"
 fi
 
 if [ "$REMOVE_SKILLS" -eq 1 ] && [ -f "$BACKUP_DIR/added-skills.json" ]; then
@@ -152,29 +153,15 @@ if [ "$REMOVE_SKILLS" -eq 1 ] && [ -f "$BACKUP_DIR/added-skills.json" ]; then
   ' "$BACKUP_DIR/added-skills.json")
 fi
 
-if [ "$REMOVE_EXTRAS" -eq 1 ]; then
-  if [ -f "$BACKUP_DIR/added-graphify.txt" ]; then
-    G_INST="$(cat "$BACKUP_DIR/added-graphify.txt")"
-    case "$G_INST" in
-      uv)   uv tool uninstall graphifyy && ok "Uninstalled graphifyy (uv)" || warn "Could not uninstall graphifyy via uv" ;;
-      pipx) pipx uninstall graphifyy && ok "Uninstalled graphifyy (pipx)" || warn "Could not uninstall graphifyy via pipx" ;;
-      pip)  python3 -m pip uninstall -y graphifyy && ok "Uninstalled graphifyy (pip)" || warn "Could not uninstall graphifyy via pip" ;;
-    esac
-  fi
-
-  if [ -f "$BACKUP_DIR/started-searxng.txt" ] && [ "$(cat "$BACKUP_DIR/started-searxng.txt")" = "1" ]; then
-    SEARXNG_COMPOSE_DIR="$PI_AGENT_DIR/searxng"
-    if [ -d "$SEARXNG_COMPOSE_DIR" ]; then
-      if command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
-        (cd "$SEARXNG_COMPOSE_DIR" && podman compose down) && ok "Stopped local SearXNG (podman)" || true
-      elif command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-        (cd "$SEARXNG_COMPOSE_DIR" && docker compose down) && ok "Stopped local SearXNG (docker)" || true
-      fi
-      rm -rf "$SEARXNG_COMPOSE_DIR"
-    fi
-  fi
+if [ "$REMOVE_EXTRAS" -eq 1 ] && [ -f "$BACKUP_DIR/added-graphify.txt" ]; then
+  G_INST="$(cat "$BACKUP_DIR/added-graphify.txt")"
+  case "$G_INST" in
+    uv)   uv tool uninstall graphifyy && ok "Uninstalled graphifyy (uv)" || warn "Could not uninstall graphifyy via uv" ;;
+    pipx) pipx uninstall graphifyy && ok "Uninstalled graphifyy (pipx)" || warn "Could not uninstall graphifyy via pipx" ;;
+    pip)  python3 -m pip uninstall -y graphifyy && ok "Uninstalled graphifyy (pip)" || warn "Could not uninstall graphifyy via pip" ;;
+  esac
 fi
 
 echo ""
-ok "Restore complete! Restart 'pi' (and open a new terminal) to load your restored configuration."
+ok "Restore complete! Restart 'pi' to load your restored configuration."
 echo "Note: Backup preserved at $BACKUP_DIR (delete it manually once you're happy)."

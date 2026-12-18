@@ -1,0 +1,99 @@
+# Self-hosted degoog + Postgres + FlareSolverr + Browserless + Camoufox stack
+# Copy .env.example -> .env and set strong passwords before running:
+#   mkdir -p data && docker compose up -d --build
+
+services:
+  degoog:
+    image: ghcr.io/degoog-org/degoog:latest
+    restart: unless-stopped
+    ports:
+      - "${DEGOOG_HOST_BIND:-127.0.0.1}:4444:4444"
+    volumes:
+      - ./data:/app/data
+    env_file:
+      - .env
+    environment:
+      DEGOOG_PORT: "4444"
+      DEGOOG_BIND: "0.0.0.0"
+      DEGOOG_DATA_DIR: "/app/data"
+      DEGOOG_SETTINGS_AUTH_ENABLED: "true"
+      DEGOOG_AUTH_REQUIRE_LOGIN: "false"
+      DEGOOG_SETTINGS_PASSWORD_MIN_LENGTH: "16"
+      DEGOOG_POSTGRES_HOST: "postgres"
+      DEGOOG_POSTGRES_PORT: "5432"
+      DEGOOG_POSTGRES_DB: "degoog"
+      DEGOOG_POSTGRES_USER: "degoog"
+      DEGOOG_POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      DEGOOG_POSTGRES_SSL: "false"
+      DEGOOG_FLARESOLVERR_URL: "http://flaresolverr:8191"
+      DEGOOG_BROWSERLESS_URL: "http://browserless:3000"
+      DEGOOG_CAMOUFOX_URL: "http://camoufox:3000"
+      DEGOOG_TRUST_PROXY: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      flaresolverr:
+        condition: service_started
+      browserless:
+        condition: service_started
+      camoufox:
+        condition: service_started
+    networks:
+      - degoog-net
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: "degoog"
+      POSTGRES_USER: "degoog"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U degoog -d degoog"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - degoog-net
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: info
+      LOG_HTML: "false"
+      CAPTCHA_SOLVER: none
+      TZ: ${TZ:-UTC}
+    networks:
+      - degoog-net
+
+  browserless:
+    image: ghcr.io/browserless/chromium:latest
+    restart: unless-stopped
+    shm_size: "1gb"
+    environment:
+      TIMEOUT: "60000"
+      CONCURRENT: "10"
+      DEFAULT_STEALTH: "true"
+      DEFAULT_BLOCK_ADS: "true"
+      DEFAULT_HEADLESS: "new"
+      DEFAULT_LAUNCH_ARGS: '["--no-sandbox","--disable-setuid-sandbox","--disable-dev-shm-usage"]'
+    networks:
+      - degoog-net
+
+  camoufox:
+    build:
+      context: ./camoufox
+    restart: unless-stopped
+    shm_size: "1gb"
+    networks:
+      - degoog-net
+
+volumes:
+  postgres-data:
+
+networks:
+  degoog-net:
+    driver: bridge

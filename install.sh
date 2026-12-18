@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Pi Optimized Stack Installer
 # - Automatically installs Pi packages (including pi-web-access + degoog), universal skills, and graphify CLI
+# - Supports self-hosted degoog (bundled Docker/Podman Compose stack, existing LAN/remote URL, or public degoog.org)
 # - Backs up your existing Pi / Ponytail / web-search setup before touching anything
 # - Preserves your existing model, provider, auth, sessions, and custom packages
 # - 100% reversible at any time via ./restore.sh (or ./restore.sh --full)
@@ -40,6 +41,7 @@ SKIP_PACKAGES=0
 SKIP_SKILLS=0
 SKIP_GRAPHIFY=0
 SKIP_WEB_CONFIG=0
+AUTO_DEGOOG=0
 DEGOOG_URL_ARG=""
 DISABLE_UNUSED_BUILTINS=1
 
@@ -50,11 +52,14 @@ Usage: ./install.sh [options]
 Options:
   -y, --yes               Non-interactive mode (accept defaults automatically)
   --dry-run               Show what would be backed up and installed without making changes
-  --degoog-url <url>      Use a self-hosted degoog endpoint (e.g. http://192.168.1.50:4444 or https://degoog.example.com)
+  --degoog-url <url>      Point pi-web-access at an existing self-hosted degoog URL
+                          (e.g. http://192.168.1.50:4444 or https://degoog.example.com)
+  --auto-degoog           Deploy the bundled self-hosted degoog Docker/Podman Compose stack
+                          locally on http://127.0.0.1:4444 (if not already running)
   --skip-packages         Skip `pi install` for npm packages
   --skip-skills           Skip `npx skills add` for impeccable and deep-research
   --skip-graphify         Skip automatic `graphifyy` Python CLI installation
-  --skip-web-config       Do not write/update web-search.json
+  --skip-web-config       Do not write/update web-search.json or start local degoog
   --keep-builtins         Do not add -builtin:mcp / -builtin:llama.cpp to settings.json
   -h, --help              Show this help message
 EOF
@@ -68,6 +73,7 @@ while [ $# -gt 0 ]; do
       shift
       DEGOOG_URL_ARG="${1:-}"
       ;;
+    --auto-degoog) AUTO_DEGOOG=1 ;;
     --skip-packages) SKIP_PACKAGES=1 ;;
     --skip-skills) SKIP_SKILLS=1 ;;
     --skip-graphify) SKIP_GRAPHIFY=1 ;;
@@ -84,13 +90,19 @@ warn()  { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
 ok()    { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
 err()   { printf '\033[1;31m[ERR]\033[0m %s\n' "$*" >&2; }
 
-detect_shell_rc() {
-  local sh_name
-  sh_name="$(basename "${SHELL:-bash}")"
-  if [ "$sh_name" = "zsh" ]; then
-    echo "$HOME/.zshenv"
-  else
-    echo "$HOME/.bashrc"
+probe_degoog() {
+  local url="${1%/}"
+  command -v curl >/dev/null 2>&1 || return 1
+  curl -fsS --max-time 4 "${url}/readyz" >/dev/null 2>&1 && return 0
+  curl -fsS --max-time 4 "${url}/api/engines" 2>/dev/null \
+    | node -e 'try { const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.exit(Array.isArray(d.engines) ? 0 : 1); } catch { process.exit(1); }'
+}
+
+detect_compose_bin() {
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+    echo "docker"
+  elif command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
+    echo "podman"
   fi
 }
 
@@ -116,13 +128,15 @@ fi
 ok "pi $(pi --version 2>/dev/null || echo '(installed)')"
 
 WEB_SEARCH_CFG="$(resolve_web_search_cfg)"
-SHELL_RC="$(detect_shell_rc)"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  info "[DRY RUN] Would back up existing files under $PI_AGENT_DIR, $PONYTAIL_CFG, $WEB_SEARCH_CFG, and $SHELL_RC"
+  info "[DRY RUN] Would back up existing files under $PI_AGENT_DIR, $PONYTAIL_CFG, and $WEB_SEARCH_CFG"
   info "[DRY RUN] Would install 7 Pi npm packages including pi-web-access (unless --skip-packages)"
   info "[DRY RUN] Would install impeccable + deep-research via npx skills (unless --skip-skills)"
   info "[DRY RUN] Would install graphifyy CLI via uv/pipx/pip if missing (unless --skip-graphify)"
+  if [ "$AUTO_DEGOOG" -eq 1 ]; then
+    info "[DRY RUN] Would deploy bundled self-hosted degoog stack to $PI_AGENT_DIR/degoog (http://127.0.0.1:4444)"
+  fi
   info "[DRY RUN] Would configure degoog in $WEB_SEARCH_CFG (unless --skip-web-config)"
   info "[DRY RUN] Would install APPEND_SYSTEM.md, AGENTS.md, lazy-browser-tools.ts, workflow-gate.ts, research-bridge, 6 subagents, ponytail config"
   info "[DRY RUN] Would smart-merge $PI_AGENT_DIR/settings.json preserving your existing provider/model/custom settings"
@@ -158,9 +172,8 @@ backup_item "$PI_AGENT_DIR/AGENTS.md" "pi/AGENTS.md"
 backup_item "$PI_AGENT_DIR/agents" "pi/agents"
 backup_item "$PI_AGENT_DIR/extensions" "pi/extensions"
 backup_item "$PI_AGENT_DIR/skills" "pi/skills"
+backup_item "$PI_AGENT_DIR/degoog" "pi/degoog"
 backup_item "$PONYTAIL_CFG" "ponytail/config.json"
-backup_item "$SHELL_RC" "shell/rc"
-printf '%s\n' "$SHELL_RC" > "$BACKUP_DIR/shell-rc-path.txt"
 
 node -e '
   const fs = require("fs");
@@ -183,7 +196,7 @@ printf '%s\n' "$BACKUP_DIR" > "$PI_AGENT_DIR/backups/.pi-stack-latest-backup"
 ok "Backup complete."
 
 # ---------------------------------------------------------------------------
-# 3. Install Pi packages (and remove superseded searxng/smart-fetch if upgrading)
+# 3. Install Pi packages
 # ---------------------------------------------------------------------------
 STACK_PACKAGES=(
   "npm:pi-web-access"
@@ -197,18 +210,6 @@ STACK_PACKAGES=(
 
 INSTALLED_NEW_PACKAGES=()
 if [ "$SKIP_PACKAGES" -eq 0 ]; then
-  # Remove superseded packages from older pi-stack versions if present (pi-web-access owns web_search + fetch_content)
-  for legacy_pkg in "npm:pi-searxng-search" "npm:pi-smart-fetch"; do
-    had_legacy="$(node -e '
-      const list = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-      console.log(list.includes(process.argv[2]) ? "yes" : "no");
-    ' "$BACKUP_DIR/preexisting-packages.json" "$legacy_pkg")"
-    if [ "$had_legacy" = "yes" ]; then
-      info "Removing superseded package $legacy_pkg (replaced by pi-web-access)..."
-      pi remove "$legacy_pkg" || true
-    fi
-  done
-
   info "Installing Pi packages..."
   for pkg in "${STACK_PACKAGES[@]}"; do
     pkg_dir="${pkg#npm:}"
@@ -292,18 +293,98 @@ fi
 printf '%s\n' "$GRAPHIFY_INSTALLER" > "$BACKUP_DIR/added-graphify.txt"
 
 # ---------------------------------------------------------------------------
-# 6. Configure pi-web-access (degoog search + SSRF / HTTP handling)
+# 6. Configure pi-web-access + optional self-hosted degoog Compose stack
 # ---------------------------------------------------------------------------
+STARTED_DEGOOG=0
+DEGOOG_COMPOSE_DIR="$PI_AGENT_DIR/degoog"
+
 if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
   RESOLVED_DEGOOG_URL="${DEGOOG_URL_ARG:-${DEGOOG_URL:-}}"
-  if [ -z "$RESOLVED_DEGOOG_URL" ] && [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
-    printf "Enter your self-hosted degoog URL (e.g. http://192.168.1.50:4444), or press Enter for public https://degoog.org: "
-    read -r user_degoog_url
-    RESOLVED_DEGOOG_URL="${user_degoog_url%/}"
+  START_LOCAL_DEGOOG=0
+
+  if [ -z "$RESOLVED_DEGOOG_URL" ]; then
+    if [ "$AUTO_DEGOOG" -eq 1 ]; then
+      if probe_degoog "http://127.0.0.1:4444"; then
+        RESOLVED_DEGOOG_URL="http://127.0.0.1:4444"
+        ok "Detected running local degoog at $RESOLVED_DEGOOG_URL"
+      else
+        START_LOCAL_DEGOOG=1
+      fi
+    elif [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
+      printf "Enter self-hosted degoog URL (e.g. http://192.168.1.50:4444), 'local' to deploy Docker/Podman stack on 127.0.0.1:4444, or Enter for public https://degoog.org: "
+      read -r user_degoog_choice
+      if [ "$user_degoog_choice" = "local" ] || [ "$user_degoog_choice" = "LOCAL" ]; then
+        if probe_degoog "http://127.0.0.1:4444"; then
+          RESOLVED_DEGOOG_URL="http://127.0.0.1:4444"
+          ok "Detected running local degoog at $RESOLVED_DEGOOG_URL"
+        else
+          START_LOCAL_DEGOOG=1
+        fi
+      else
+        RESOLVED_DEGOOG_URL="${user_degoog_choice%/}"
+      fi
+    fi
   fi
   RESOLVED_DEGOOG_URL="${RESOLVED_DEGOOG_URL%/}"
 
-  # Optional: if self-hosted degoog is reachable right now, detect whether Google engine should be excluded
+  if [ "$START_LOCAL_DEGOOG" -eq 1 ]; then
+    CONTAINER_BIN="$(detect_compose_bin || true)"
+    BUNDLED_DEGOOG="$SCRIPT_DIR/degoog"
+    if [ -n "$CONTAINER_BIN" ] && [ -f "$BUNDLED_DEGOOG/compose.yaml" ]; then
+      info "Deploying self-hosted degoog stack via $CONTAINER_BIN compose in $DEGOOG_COMPOSE_DIR..."
+      mkdir -p "$DEGOOG_COMPOSE_DIR/data"
+      cp -a "$BUNDLED_DEGOOG/compose.yaml" "$DEGOOG_COMPOSE_DIR/compose.yaml"
+      cp -a "$BUNDLED_DEGOOG/.env.example" "$DEGOOG_COMPOSE_DIR/.env.example"
+      cp -a "$BUNDLED_DEGOOG/camoufox" "$DEGOOG_COMPOSE_DIR/"
+
+      if [ ! -f "$DEGOOG_COMPOSE_DIR/.env" ]; then
+        node -e '
+          const fs = require("fs");
+          const crypto = require("crypto");
+          const uid = process.getuid ? process.getuid() : 1000;
+          const gid = process.getgid ? process.getgid() : 1000;
+          const tz = process.env.TZ || "UTC";
+          const pgPass = crypto.randomBytes(24).toString("hex");
+          const adminPass = crypto.randomBytes(24).toString("hex");
+          const envContent = [
+            `PUID=${uid}`,
+            `PGID=${gid}`,
+            `TZ=${tz}`,
+            `DEGOOG_HOST_BIND=127.0.0.1`,
+            `POSTGRES_PASSWORD=${pgPass}`,
+            `DEGOOG_SETTINGS_PASSWORDS=${adminPass}`,
+          ].join("\n") + "\n";
+          fs.writeFileSync(process.argv[1], envContent, { mode: 0o600 });
+        ' "$DEGOOG_COMPOSE_DIR/.env"
+        ok "Generated randomized credentials in $DEGOOG_COMPOSE_DIR/.env"
+      fi
+
+      if (cd "$DEGOOG_COMPOSE_DIR" && "$CONTAINER_BIN" compose up -d --build); then
+        STARTED_DEGOOG=1
+        RESOLVED_DEGOOG_URL="http://127.0.0.1:4444"
+        info "Waiting for local degoog to become ready on $RESOLVED_DEGOOG_URL..."
+        degoog_ready=0
+        for _ in $(seq 1 20); do
+          if probe_degoog "$RESOLVED_DEGOOG_URL"; then
+            degoog_ready=1
+            ok "Local degoog is live at $RESOLVED_DEGOOG_URL"
+            break
+          fi
+          sleep 2
+        done
+        if [ "$degoog_ready" -eq 0 ]; then
+          warn "Local degoog containers started, but /readyz did not answer within 40s (still warming up); saving URL anyway."
+        fi
+      else
+        warn "Failed to start local degoog stack; falling back to public https://degoog.org."
+        RESOLVED_DEGOOG_URL=""
+      fi
+    else
+      warn "docker/podman compose not found or bundled degoog/ missing; falling back to public https://degoog.org."
+    fi
+  fi
+
+  # Optional: if self-hosted degoog is reachable right now, prefer fast non-CAPTCHA engines
   FAST_ENGINES_JSON=""
   if [ -n "$RESOLVED_DEGOOG_URL" ] && command -v curl >/dev/null 2>&1; then
     if ENGINES_RAW="$(curl -sS --max-time 4 "${RESOLVED_DEGOOG_URL}/api/engines" 2>/dev/null)"; then
@@ -344,29 +425,41 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
         : ["transient", "network", "invalid-response"],
     };
 
+    const addAllowRanges = (cidrs) => {
+      const existingRanges = Array.isArray(cfg.ssrf?.allowRanges) ? cfg.ssrf.allowRanges : [];
+      const next = [...existingRanges];
+      for (const cidr of cidrs) {
+        if (!next.includes(cidr)) next.push(cidr);
+      }
+      cfg.ssrf = {
+        ...(cfg.ssrf && typeof cfg.ssrf === "object" ? cfg.ssrf : {}),
+        allowRanges: next,
+      };
+    };
+
     if (degoogUrl) {
       cfg.degoogBaseUrl = degoogUrl;
       const u = new URL(degoogUrl);
       const host = u.hostname.replace(/^\[|\]$/g, "");
       const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
-      if (u.protocol === "http:" && !isLoopback) {
+      if (u.protocol === "http:") {
         cfg.allowHttpBaseUrls = true;
       }
-      if (net.isIPv4(host) && !isLoopback) {
+      // Explicitly allow loopback or private-LAN CIDR in ssrf.allowRanges
+      if (host === "127.0.0.1") {
+        addAllowRanges(["127.0.0.1/32"]);
+      } else if (host === "::1") {
+        addAllowRanges(["::1/128"]);
+      } else if (host === "localhost") {
+        addAllowRanges(["127.0.0.1/32", "::1/128"]);
+      } else if (net.isIPv4(host) && !isLoopback) {
         const parts = host.split(".").map(Number);
         const isPrivate =
           parts[0] === 10 ||
           (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
           (parts[0] === 192 && parts[1] === 168) ||
           (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127);
-        if (isPrivate) {
-          const existingRanges = Array.isArray(cfg.ssrf?.allowRanges) ? cfg.ssrf.allowRanges : [];
-          const cidr = `${host}/32`;
-          cfg.ssrf = {
-            ...(cfg.ssrf && typeof cfg.ssrf === "object" ? cfg.ssrf : {}),
-            allowRanges: existingRanges.includes(cidr) ? existingRanges : [...existingRanges, cidr],
-          };
-        }
+        if (isPrivate) addAllowRanges([`${host}/32`]);
       }
     }
 
@@ -381,20 +474,7 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
   ' "$WEB_SEARCH_CFG" "$RESOLVED_DEGOOG_URL" "$FAST_ENGINES_JSON"
   ok "Configured degoog in $WEB_SEARCH_CFG"
 fi
-
-# Clean up legacy SearXNG pi-stack env block if upgrading from an older install, ensure ~/.local/bin in PATH
-if [ -f "$SHELL_RC" ]; then
-  node -e '
-    const fs = require("fs");
-    const p = process.argv[1];
-    const re = /\n?# >>> pi-stack env >>>[\s\S]*?# <<< pi-stack env <<<\n?/g;
-    const orig = fs.readFileSync(p, "utf8");
-    if (re.test(orig)) {
-      let s = orig.replace(re, "\n").replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n");
-      fs.writeFileSync(p, s);
-    }
-  ' "$SHELL_RC"
-fi
+printf '%s\n' "$STARTED_DEGOOG" > "$BACKUP_DIR/started-degoog.txt"
 
 # ---------------------------------------------------------------------------
 # 7. Install sanitized configs, extensions, bridge skill, and subagents
@@ -457,14 +537,13 @@ node -e '
     "npm:@insaidermobile-ux/pi-security-review",
   ];
 
-  const legacySources = new Set(["npm:pi-searxng-search", "npm:pi-smart-fetch"]);
   const sourceOf = (entry) => (typeof entry === "string" ? entry : entry?.source);
   const stackSources = new Set(orderedStack.map(sourceOf));
 
   const existing = Array.isArray(settings.packages) ? settings.packages : [];
   const extras = existing.filter((p) => {
     const src = sourceOf(p);
-    return src && !stackSources.has(src) && !legacySources.has(src);
+    return src && !stackSources.has(src);
   });
 
   settings.packages = [...orderedStack, ...extras];
@@ -513,13 +592,13 @@ Backup saved at:
   $BACKUP_DIR
 
 Web search config:
-  $WEB_SEARCH_CFG (provider: degoog)
+  $WEB_SEARCH_CFG (provider: degoog${RESOLVED_DEGOOG_URL:+, endpoint: $RESOLVED_DEGOOG_URL})
 
 To restore your exact previous setup at any time:
   $SCRIPT_DIR/restore.sh          # restore configs & web-search.json
-  $SCRIPT_DIR/restore.sh --full   # also remove newly installed packages/skills/graphify
+  $SCRIPT_DIR/restore.sh --full   # also remove newly installed packages/skills/graphify/degoog
 
 Next step:
   Start 'pi' in any repo and check '/browser-tools status' or '/workflow-status'.
-  See README.md for the full workflow and slash-command cheat sheet.
+  See README.md (and degoog/README.md) for the full workflow and slash-command cheat sheet.
 EOF
