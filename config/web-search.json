@@ -1,0 +1,7 @@
+{
+  "provider": "degoog",
+  "searchRouting": {
+    "providers": ["degoog"],
+    "fallbackOn": ["transient", "network", "invalid-response"]
+  }
+}

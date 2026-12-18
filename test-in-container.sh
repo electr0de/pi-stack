@@ -46,8 +46,8 @@ echo "==> Running full isolated install + verification + restore test..."
 }
 EOF
 
-    echo "--- [2/5] Running REAL /stack/install.sh (full packages + skills + graphifyy + env) ---"
-    /stack/install.sh --yes --searxng-url http://127.0.0.1:8080
+    echo "--- [2/5] Running REAL /stack/install.sh (full packages + skills + graphifyy + degoog web-search.json) ---"
+    /stack/install.sh --yes --degoog-url http://10.0.0.5:4444
 
     echo "--- [3/5] Verifying installed stack ---"
     export PATH="$HOME/.local/bin:$PATH"
@@ -70,12 +70,22 @@ EOF
       }
       const srcs = s.packages.map(p => typeof p === "string" ? p : p.source);
       for (const req of [
-        "npm:pi-searxng-search", "npm:pi-smart-fetch", "npm:pi-chrome-dev-tools",
+        "npm:pi-web-access", "npm:pi-chrome-dev-tools",
         "npm:context-mode", "npm:@dietrichgebert/ponytail", "npm:graphify-pi",
         "npm:pi-superpowers-plus", "npm:@insaidermobile-ux/pi-security-review",
         "npm:friend-custom-pkg"
       ]) {
         if (!srcs.includes(req)) throw new Error("Missing package in settings.json: " + req);
+      }
+      const ws = JSON.parse(fs.readFileSync(process.env.HOME + "/.pi/agent/web-search.json", "utf8"));
+      if (ws.provider !== "degoog" || ws.degoogBaseUrl !== "http://10.0.0.5:4444" || ws.allowHttpBaseUrls !== true) {
+        throw new Error("web-search.json degoog fields invalid");
+      }
+      if (!Array.isArray(ws.searchRouting?.fallbackOn) || ws.searchRouting.fallbackOn.length === 0) {
+        throw new Error("web-search.json searchRouting.fallbackOn missing");
+      }
+      if (!Array.isArray(ws.ssrf?.allowRanges) || !ws.ssrf.allowRanges.includes("10.0.0.5/32")) {
+        throw new Error("web-search.json ssrf.allowRanges missing 10.0.0.5/32");
       }
       if (srcs.indexOf("npm:@dietrichgebert/ponytail") > srcs.indexOf("npm:graphify-pi")) {
         throw new Error("ponytail must precede graphify-pi");
@@ -89,7 +99,7 @@ EOF
       console.log("OK: settings.json smart-merge & ponytail config verified");
     '\''
 
-    grep -q "PI_SUBAGENT_ENV_PASSTHROUGH=\"SEARXNG_URL\"" "$HOME/.bashrc" && echo "OK: shell env wired"
+    grep -q "fetch_content" "$HOME/.pi/agent/agents/researcher.md" && echo "OK: researcher.md updated for pi-web-access"
     pi list
     python3 "$HOME/.agents/skills/deep-research/scripts/validate_report.py" --help >/dev/null && echo "OK: deep-research python scripts"
 
@@ -120,6 +130,7 @@ EOF
     grep -q "\"defaultMode\":\"full\"" "$HOME/.config/ponytail/config.json" && echo "OK: ponytail config restored"
     grep -q "export EDITOR=vim" "$HOME/.bashrc" && ! grep -q "pi-stack env" "$HOME/.bashrc" && echo "OK: .bashrc restored cleanly"
     test ! -e "$HOME/.pi/agent/APPEND_SYSTEM.md" && echo "OK: APPEND_SYSTEM.md removed"
+    test ! -e "$HOME/.pi/agent/web-search.json" && echo "OK: web-search.json removed"
     test ! -e "$HOME/.pi/agent/extensions" && echo "OK: extensions dir removed"
     test ! -e "$HOME/.pi/agent/agents" && echo "OK: agents dir removed"
     test ! -e "$HOME/.agents/skills/impeccable" && echo "OK: impeccable uninstalled"

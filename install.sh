@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Pi Optimized Stack Installer
-# - Automatically installs Pi packages, universal skills, graphify CLI, and SearXNG wiring
-# - Backs up your existing Pi / Ponytail / shell setup before touching anything
+# - Automatically installs Pi packages (including pi-web-access + degoog), universal skills, and graphify CLI
+# - Backs up your existing Pi / Ponytail / web-search setup before touching anything
 # - Preserves your existing model, provider, auth, sessions, and custom packages
 # - 100% reversible at any time via ./restore.sh (or ./restore.sh --full)
 set -euo pipefail
@@ -13,14 +13,34 @@ XDG_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
 PONYTAIL_CFG="$XDG_CFG/ponytail/config.json"
 AGENTS_SKILLS_DIR="$HOME/.agents/skills"
 
+# Resolve pi-web-access's exact web-search.json location (matches utils.ts getWebSearchConfigDir)
+resolve_web_search_cfg() {
+  if [ -n "${PI_CODING_AGENT_DIR:-}" ]; then
+    echo "$PI_CODING_AGENT_DIR/web-search.json"
+  elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    if [ -f "$XDG_CONFIG_HOME/pi/web-search.json" ]; then
+      echo "$XDG_CONFIG_HOME/pi/web-search.json"
+    elif [ -f "$HOME/.pi/web-search.json" ]; then
+      echo "$HOME/.pi/web-search.json"
+    else
+      echo "$XDG_CONFIG_HOME/pi/web-search.json"
+    fi
+  elif [ -f "$HOME/.pi/agent/web-search.json" ]; then
+    echo "$HOME/.pi/agent/web-search.json"
+  elif [ -f "$HOME/.pi/web-search.json" ]; then
+    echo "$HOME/.pi/web-search.json"
+  else
+    echo "$HOME/.pi/agent/web-search.json"
+  fi
+}
+
 DRY_RUN=0
 ASSUME_YES=0
 SKIP_PACKAGES=0
 SKIP_SKILLS=0
 SKIP_GRAPHIFY=0
-SKIP_SEARXNG=0
-AUTO_SEARXNG=0
-SEARXNG_URL_ARG=""
+SKIP_WEB_CONFIG=0
+DEGOOG_URL_ARG=""
 DISABLE_UNUSED_BUILTINS=1
 
 usage() {
@@ -30,12 +50,11 @@ Usage: ./install.sh [options]
 Options:
   -y, --yes               Non-interactive mode (accept defaults automatically)
   --dry-run               Show what would be backed up and installed without making changes
-  --searxng-url <url>     Use an existing SearXNG endpoint (e.g. http://127.0.0.1:8080)
-  --auto-searxng          Automatically start local SearXNG container if none is running
+  --degoog-url <url>      Use a self-hosted degoog endpoint (e.g. http://192.168.1.50:4444 or https://degoog.example.com)
   --skip-packages         Skip `pi install` for npm packages
   --skip-skills           Skip `npx skills add` for impeccable and deep-research
   --skip-graphify         Skip automatic `graphifyy` Python CLI installation
-  --skip-searxng          Skip SearXNG detection/container setup and shell env wiring
+  --skip-web-config       Do not write/update web-search.json
   --keep-builtins         Do not add -builtin:mcp / -builtin:llama.cpp to settings.json
   -h, --help              Show this help message
 EOF
@@ -45,15 +64,14 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) ASSUME_YES=1 ;;
     --dry-run) DRY_RUN=1 ;;
-    --searxng-url)
+    --degoog-url)
       shift
-      SEARXNG_URL_ARG="${1:-}"
+      DEGOOG_URL_ARG="${1:-}"
       ;;
-    --auto-searxng) AUTO_SEARXNG=1 ;;
     --skip-packages) SKIP_PACKAGES=1 ;;
     --skip-skills) SKIP_SKILLS=1 ;;
     --skip-graphify) SKIP_GRAPHIFY=1 ;;
-    --skip-searxng) SKIP_SEARXNG=1 ;;
+    --skip-web-config) SKIP_WEB_CONFIG=1 ;;
     --keep-builtins) DISABLE_UNUSED_BUILTINS=0 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
@@ -74,13 +92,6 @@ detect_shell_rc() {
   else
     echo "$HOME/.bashrc"
   fi
-}
-
-probe_searxng() {
-  local url="${1%/}"
-  command -v curl >/dev/null 2>&1 || return 1
-  curl -sS --max-time 4 "${url}/search?q=test&format=json" 2>/dev/null \
-    | node -e 'try { const j = JSON.parse(require("fs").readFileSync(0,"utf8")); process.exit(Array.isArray(j.results) ? 0 : 1); } catch { process.exit(1); }'
 }
 
 # ---------------------------------------------------------------------------
@@ -104,15 +115,16 @@ else
 fi
 ok "pi $(pi --version 2>/dev/null || echo '(installed)')"
 
+WEB_SEARCH_CFG="$(resolve_web_search_cfg)"
 SHELL_RC="$(detect_shell_rc)"
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  info "[DRY RUN] Would back up existing files under $PI_AGENT_DIR, $PONYTAIL_CFG, and $SHELL_RC"
-  info "[DRY RUN] Would install 8 Pi npm packages (unless --skip-packages)"
+  info "[DRY RUN] Would back up existing files under $PI_AGENT_DIR, $PONYTAIL_CFG, $WEB_SEARCH_CFG, and $SHELL_RC"
+  info "[DRY RUN] Would install 7 Pi npm packages including pi-web-access (unless --skip-packages)"
   info "[DRY RUN] Would install impeccable + deep-research via npx skills (unless --skip-skills)"
   info "[DRY RUN] Would install graphifyy CLI via uv/pipx/pip if missing (unless --skip-graphify)"
-  info "[DRY RUN] Would configure SearXNG + wire SEARXNG_URL & PI_SUBAGENT_ENV_PASSTHROUGH in $SHELL_RC (unless --skip-searxng)"
-  info "[DRY RUN] Would install APPEND_SYSTEM.md, AGENTS.md, lazy-browser-tools.ts, research-bridge, 6 subagents, ponytail config"
+  info "[DRY RUN] Would configure degoog in $WEB_SEARCH_CFG (unless --skip-web-config)"
+  info "[DRY RUN] Would install APPEND_SYSTEM.md, AGENTS.md, lazy-browser-tools.ts, workflow-gate.ts, research-bridge, 6 subagents, ponytail config"
   info "[DRY RUN] Would smart-merge $PI_AGENT_DIR/settings.json preserving your existing provider/model/custom settings"
   exit 0
 fi
@@ -138,6 +150,8 @@ backup_item() {
 
 touch "$BACKUP_DIR/existed.list"
 backup_item "$PI_AGENT_DIR/settings.json" "pi/settings.json"
+backup_item "$WEB_SEARCH_CFG" "pi/web-search.json"
+printf '%s\n' "$WEB_SEARCH_CFG" > "$BACKUP_DIR/web-search-cfg-path.txt"
 backup_item "$PI_AGENT_DIR/SYSTEM.md" "pi/SYSTEM.md"
 backup_item "$PI_AGENT_DIR/APPEND_SYSTEM.md" "pi/APPEND_SYSTEM.md"
 backup_item "$PI_AGENT_DIR/AGENTS.md" "pi/AGENTS.md"
@@ -169,11 +183,10 @@ printf '%s\n' "$BACKUP_DIR" > "$PI_AGENT_DIR/backups/.pi-stack-latest-backup"
 ok "Backup complete."
 
 # ---------------------------------------------------------------------------
-# 3. Install Pi packages
+# 3. Install Pi packages (and remove superseded searxng/smart-fetch if upgrading)
 # ---------------------------------------------------------------------------
 STACK_PACKAGES=(
-  "npm:pi-searxng-search"
-  "npm:pi-smart-fetch"
+  "npm:pi-web-access"
   "npm:pi-chrome-dev-tools"
   "npm:context-mode"
   "npm:@dietrichgebert/ponytail"
@@ -184,6 +197,18 @@ STACK_PACKAGES=(
 
 INSTALLED_NEW_PACKAGES=()
 if [ "$SKIP_PACKAGES" -eq 0 ]; then
+  # Remove superseded packages from older pi-stack versions if present (pi-web-access owns web_search + fetch_content)
+  for legacy_pkg in "npm:pi-searxng-search" "npm:pi-smart-fetch"; do
+    had_legacy="$(node -e '
+      const list = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      console.log(list.includes(process.argv[2]) ? "yes" : "no");
+    ' "$BACKUP_DIR/preexisting-packages.json" "$legacy_pkg")"
+    if [ "$had_legacy" = "yes" ]; then
+      info "Removing superseded package $legacy_pkg (replaced by pi-web-access)..."
+      pi remove "$legacy_pkg" || true
+    fi
+  done
+
   info "Installing Pi packages..."
   for pkg in "${STACK_PACKAGES[@]}"; do
     pkg_dir="${pkg#npm:}"
@@ -267,102 +292,112 @@ fi
 printf '%s\n' "$GRAPHIFY_INSTALLER" > "$BACKUP_DIR/added-graphify.txt"
 
 # ---------------------------------------------------------------------------
-# 6. Automatic SearXNG detection / optional local container + shell env wiring
+# 6. Configure pi-web-access (degoog search + SSRF / HTTP handling)
 # ---------------------------------------------------------------------------
-RESOLVED_SEARXNG_URL="${SEARXNG_URL_ARG:-${SEARXNG_URL:-http://127.0.0.1:8080}}"
-STARTED_SEARXNG=0
-SEARXNG_COMPOSE_DIR="$PI_AGENT_DIR/searxng"
+if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
+  RESOLVED_DEGOOG_URL="${DEGOOG_URL_ARG:-${DEGOOG_URL:-}}"
+  if [ -z "$RESOLVED_DEGOOG_URL" ] && [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
+    printf "Enter your self-hosted degoog URL (e.g. http://192.168.1.50:4444), or press Enter for public https://degoog.org: "
+    read -r user_degoog_url
+    RESOLVED_DEGOOG_URL="${user_degoog_url%/}"
+  fi
+  RESOLVED_DEGOOG_URL="${RESOLVED_DEGOOG_URL%/}"
 
-if [ "$SKIP_SEARXNG" -eq 0 ]; then
-  info "Checking SearXNG endpoint ($RESOLVED_SEARXNG_URL)..."
-  if probe_searxng "$RESOLVED_SEARXNG_URL"; then
-    ok "Live SearXNG JSON API detected at $RESOLVED_SEARXNG_URL"
-  else
-    warn "No live SearXNG JSON endpoint responded at $RESOLVED_SEARXNG_URL."
-
-    # Offer interactive choice unless non-interactive
-    START_LOCAL=0
-    if [ "$AUTO_SEARXNG" -eq 1 ]; then
-      START_LOCAL=1
-    elif [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
-      printf "Enter an existing SearXNG URL, or press Enter to start a local SearXNG container on 127.0.0.1:8080 (type 'skip' to configure later): "
-      read -r user_url
-      if [ "$user_url" = "skip" ]; then
-        warn "Skipping SearXNG startup — you can set SEARXNG_URL later."
-      elif [ -n "$user_url" ]; then
-        RESOLVED_SEARXNG_URL="${user_url%/}"
-        if probe_searxng "$RESOLVED_SEARXNG_URL"; then
-          ok "Verified SearXNG at $RESOLVED_SEARXNG_URL"
-        else
-          warn "Could not verify JSON output at $RESOLVED_SEARXNG_URL right now; saving URL anyway."
-        fi
-      else
-        START_LOCAL=1
-      fi
-    fi
-
-    if [ "$START_LOCAL" -eq 1 ]; then
-      BUNDLED_SEARXNG="$PI_AGENT_DIR/npm/node_modules/pi-searxng-search/searxng"
-      CONTAINER_BIN=""
-      if command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
-        CONTAINER_BIN="podman"
-      elif command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-        CONTAINER_BIN="docker"
-      fi
-
-      if [ -n "$CONTAINER_BIN" ] && [ -d "$BUNDLED_SEARXNG" ]; then
-        info "Starting local SearXNG via $CONTAINER_BIN compose in $SEARXNG_COMPOSE_DIR..."
-        mkdir -p "$SEARXNG_COMPOSE_DIR"
-        cp -a "$BUNDLED_SEARXNG/." "$SEARXNG_COMPOSE_DIR/"
-        if (cd "$SEARXNG_COMPOSE_DIR" && "$CONTAINER_BIN" compose up -d); then
-          STARTED_SEARXNG=1
-          RESOLVED_SEARXNG_URL="http://127.0.0.1:8080"
-          info "Waiting for local SearXNG to come up..."
-          for _ in 1 2 3 4 5 6 7 8 9 10; do
-            if probe_searxng "$RESOLVED_SEARXNG_URL"; then
-              ok "Local SearXNG is live at $RESOLVED_SEARXNG_URL"
-              break
-            fi
-            sleep 2
-          done
-        else
-          warn "Failed to start local SearXNG container; continuing."
-        fi
-      else
-        warn "podman/docker compose or bundled searxng config not available; skipping local container."
-      fi
+  # Optional: if self-hosted degoog is reachable right now, detect whether Google engine should be excluded
+  FAST_ENGINES_JSON=""
+  if [ -n "$RESOLVED_DEGOOG_URL" ] && command -v curl >/dev/null 2>&1; then
+    if ENGINES_RAW="$(curl -sS --max-time 4 "${RESOLVED_DEGOOG_URL}/api/engines" 2>/dev/null)"; then
+      FAST_ENGINES_JSON="$(node -e '
+        try {
+          const d = JSON.parse(process.argv[1]);
+          const web = (d.engines || []).filter(e => Array.isArray(e.searchTypes) && e.searchTypes.includes("web")).map(e => e.id);
+          const preferred = [
+            "degoog-org-official-extensions-duckduckgo-engine",
+            "degoog-org-official-extensions-startpage-engine",
+            "keenableai-degoog-store-keenable-engine",
+            "redue-wq-macrogem-web-suite-yep-engine",
+            "degoog-org-official-extensions-wikipedia-engine"
+          ].filter(id => web.includes(id));
+          if (preferred.length >= 2) console.log(JSON.stringify(preferred));
+        } catch {}
+      ' "$ENGINES_RAW" 2>/dev/null || true)"
     fi
   fi
 
-  # Wire SEARXNG_URL + PI_SUBAGENT_ENV_PASSTHROUGH cleanly into shell rc (delimited block for safe rollback)
-  info "Updating $SHELL_RC with SEARXNG_URL and PI_SUBAGENT_ENV_PASSTHROUGH..."
-  touch "$SHELL_RC"
+  info "Writing $WEB_SEARCH_CFG..."
+  mkdir -p "$(dirname "$WEB_SEARCH_CFG")"
   node -e '
     const fs = require("fs");
-    const rcPath = process.argv[1];
-    const url = process.argv[2];
-    const START = "# >>> pi-stack env >>>";
-    const END = "# <<< pi-stack env <<<";
-    const block = [
-      START,
-      `export PATH="$HOME/.local/bin:$PATH"`,
-      `export SEARXNG_URL="${url}"`,
-      `export PI_SUBAGENT_ENV_PASSTHROUGH="SEARXNG_URL"`,
-      END,
-    ].join("\n");
-    let content = fs.readFileSync(rcPath, "utf8");
-    const re = new RegExp(`${START}[\\s\\S]*?${END}\\n?`, "g");
-    content = content.replace(re, "");
-    if (content.length > 0 && !content.endsWith("\n")) content += "\n";
-    content += "\n" + block + "\n";
-    fs.writeFileSync(rcPath, content);
-  ' "$SHELL_RC" "${RESOLVED_SEARXNG_URL%/}"
-  ok "Wired environment block in $SHELL_RC"
+    const net = require("net");
+    const cfgPath = process.argv[1];
+    const degoogUrl = process.argv[2];
+    const fastEnginesRaw = process.argv[3];
+
+    let cfg = {};
+    try { cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")); } catch {}
+
+    cfg.provider = "degoog";
+    cfg.searchRouting = {
+      providers: ["degoog"],
+      fallbackOn: Array.isArray(cfg.searchRouting?.fallbackOn) && cfg.searchRouting.fallbackOn.length > 0
+        ? cfg.searchRouting.fallbackOn
+        : ["transient", "network", "invalid-response"],
+    };
+
+    if (degoogUrl) {
+      cfg.degoogBaseUrl = degoogUrl;
+      const u = new URL(degoogUrl);
+      const host = u.hostname.replace(/^\[|\]$/g, "");
+      const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
+      if (u.protocol === "http:" && !isLoopback) {
+        cfg.allowHttpBaseUrls = true;
+      }
+      if (net.isIPv4(host) && !isLoopback) {
+        const parts = host.split(".").map(Number);
+        const isPrivate =
+          parts[0] === 10 ||
+          (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) ||
+          (parts[0] === 192 && parts[1] === 168) ||
+          (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127);
+        if (isPrivate) {
+          const existingRanges = Array.isArray(cfg.ssrf?.allowRanges) ? cfg.ssrf.allowRanges : [];
+          const cidr = `${host}/32`;
+          cfg.ssrf = {
+            ...(cfg.ssrf && typeof cfg.ssrf === "object" ? cfg.ssrf : {}),
+            allowRanges: existingRanges.includes(cidr) ? existingRanges : [...existingRanges, cidr],
+          };
+        }
+      }
+    }
+
+    if (fastEnginesRaw) {
+      try {
+        const parsed = JSON.parse(fastEnginesRaw);
+        if (Array.isArray(parsed) && parsed.length > 0) cfg.degoogEngines = parsed;
+      } catch {}
+    }
+
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
+  ' "$WEB_SEARCH_CFG" "$RESOLVED_DEGOOG_URL" "$FAST_ENGINES_JSON"
+  ok "Configured degoog in $WEB_SEARCH_CFG"
 fi
-printf '%s\n' "$STARTED_SEARXNG" > "$BACKUP_DIR/started-searxng.txt"
+
+# Clean up legacy SearXNG pi-stack env block if upgrading from an older install, ensure ~/.local/bin in PATH
+if [ -f "$SHELL_RC" ]; then
+  node -e '
+    const fs = require("fs");
+    const p = process.argv[1];
+    const re = /\n?# >>> pi-stack env >>>[\s\S]*?# <<< pi-stack env <<<\n?/g;
+    const orig = fs.readFileSync(p, "utf8");
+    if (re.test(orig)) {
+      let s = orig.replace(re, "\n").replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n");
+      fs.writeFileSync(p, s);
+    }
+  ' "$SHELL_RC"
+fi
 
 # ---------------------------------------------------------------------------
-# 7. Install sanitized configs, extension, bridge skill, and subagents
+# 7. Install sanitized configs, extensions, bridge skill, and subagents
 # ---------------------------------------------------------------------------
 info "Installing APPEND_SYSTEM.md, AGENTS.md, extensions, skills, and subagents..."
 
@@ -410,8 +445,7 @@ node -e '
   // Ordered stack packages: context-mode & ponytail MUST load before graphify-pi
   // so before_agent_start structured sections compose without clobbering.
   const orderedStack = [
-    "npm:pi-searxng-search",
-    "npm:pi-smart-fetch",
+    "npm:pi-web-access",
     "npm:pi-chrome-dev-tools",
     { source: "npm:context-mode", skills: ["pi/skills", "!pi/skills/ctx-upgrade"] },
     { source: "npm:@dietrichgebert/ponytail", skills: ["skills/ponytail-review", "skills/ponytail-audit"] },
@@ -423,13 +457,14 @@ node -e '
     "npm:@insaidermobile-ux/pi-security-review",
   ];
 
+  const legacySources = new Set(["npm:pi-searxng-search", "npm:pi-smart-fetch"]);
   const sourceOf = (entry) => (typeof entry === "string" ? entry : entry?.source);
   const stackSources = new Set(orderedStack.map(sourceOf));
 
   const existing = Array.isArray(settings.packages) ? settings.packages : [];
   const extras = existing.filter((p) => {
     const src = sourceOf(p);
-    return src && !stackSources.has(src);
+    return src && !stackSources.has(src) && !legacySources.has(src);
   });
 
   settings.packages = [...orderedStack, ...extras];
@@ -465,6 +500,7 @@ ok "settings.json merged cleanly."
 info "Verifying installation..."
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$PI_AGENT_DIR/settings.json"
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$PONYTAIL_CFG"
+[ -f "$WEB_SEARCH_CFG" ] && node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$WEB_SEARCH_CFG"
 ok "JSON configs valid."
 
 cat <<EOF
@@ -476,11 +512,14 @@ cat <<EOF
 Backup saved at:
   $BACKUP_DIR
 
+Web search config:
+  $WEB_SEARCH_CFG (provider: degoog)
+
 To restore your exact previous setup at any time:
-  $SCRIPT_DIR/restore.sh          # restore configs & shell env
-  $SCRIPT_DIR/restore.sh --full   # also remove newly installed packages/skills/graphify/searxng
+  $SCRIPT_DIR/restore.sh          # restore configs & web-search.json
+  $SCRIPT_DIR/restore.sh --full   # also remove newly installed packages/skills/graphify
 
 Next step:
-  Open a new terminal (or run: source $SHELL_RC) and start 'pi'.
+  Start 'pi' in any repo and check '/browser-tools status' or '/workflow-status'.
   See README.md for the full workflow and slash-command cheat sheet.
 EOF

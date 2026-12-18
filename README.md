@@ -17,8 +17,7 @@ Everything uses **stock, updatable upstream packages and skills** — zero forke
 | `@dietrichgebert/ponytail` | `/ponytail-review` (diff quality/bug/bloat review) & `/ponytail-audit` (whole-repo audit) | Set to `defaultMode: "off"` (saves ~900 tokens/turn & avoids TDD/UI conflicts); core anti-overengineering rules distilled into `APPEND_SYSTEM.md` |
 | `pi-chrome-dev-tools` | 19 Playwright/Chrome browser automation & visual debugging tools | **Lazy-loaded** by `lazy-browser-tools.ts` (~3,500 tokens → ~60 tokens idle; loads on demand!) |
 | `@insaidermobile-ux/pi-security-review` | Multi-agent adversarial security audit (`/security-review`, `/security-review full`) with affirmer + challenger verification & findings store | Command-only (0 idle prompt tokens) |
-| `pi-searxng-search` | Local/self-hosted SearXNG `web_search` tool (no search API keys) | 1 lightweight tool |
-| `pi-smart-fetch` | Browser-TLS `web_fetch` & `batch_web_fetch` with clean content extraction | 2 lightweight tools |
+| `pi-web-access` | Web search (routed to **degoog**), `fetch_content` (URL/PDF/GitHub/video), `get_search_content`, and `source_check` | Replaces both `pi-searxng-search` and `pi-smart-fetch` with one unified toolset + local chunked search |
 
 ### Universal Agent Skills (`~/.agents/skills/`) & Local Components
 - **`impeccable`** — Award-winning frontend/UI design craft skill, activated *only* on UI/frontend tasks (zero overhead on backend/CLI work).
@@ -35,7 +34,8 @@ Everything uses **stock, updatable upstream packages and skills** — zero forke
 - **Pi** (`pi >= 1.6.0`) already installed and authenticated (`pi auth`) with your preferred provider/model
 - **Node.js `>= 24.15.0`** (required by `context-mode`) and `npm`/`npx`
 - **Python 3.9+** (`uv` or `pipx` recommended — `install.sh` automatically installs `graphifyy` for you)
-- **Podman or Docker** (optional — `install.sh` can automatically start a local SearXNG container if you don't already have one running, and `test-in-container.sh` uses it for isolated testing)
+- **Podman or Docker** (optional — used by `test-in-container.sh` for isolated testing)
+- *(Optional)* **Self-hosted [degoog](https://degoog.org)** instance (defaults to public `https://degoog.org` if you don't run your own)
 
 ---
 
@@ -49,11 +49,11 @@ Everything uses **stock, updatable upstream packages and skills** — zero forke
    ```bash
    ./install.sh
    ```
-   *(For a fully unattended install using an existing SearXNG server or auto-starting a local container: `./install.sh --yes --searxng-url http://<host>:<port>` or `./install.sh --yes --auto-searxng`.)*
+   *(For an unattended install pointing at your self-hosted degoog instance: `./install.sh --yes --degoog-url http://<host>:<port>` — or `./install.sh --yes` to use public `https://degoog.org`.)*
 
 **What `install.sh` automates and guarantees:**
-- **Automatically installs** all 8 stock Pi packages, `impeccable` + `deep-research` universal skills, and the `graphifyy` Python CLI (via `uv` / `pipx` / `pip`).
-- **Automatically configures SearXNG & shell env:** detects any live SearXNG endpoint, or prompts to start a local SearXNG container via `podman`/`docker compose` (saved to `~/.pi/agent/searxng/`), and writes a clean `# >>> pi-stack env >>>` block (`SEARXNG_URL` + `PI_SUBAGENT_ENV_PASSTHROUGH`) into `~/.zshenv` or `~/.bashrc`.
+- **Automatically installs** all 7 stock Pi packages (`pi-web-access`, `pi-chrome-dev-tools`, `context-mode`, `@dietrichgebert/ponytail`, `graphify-pi`, `pi-superpowers-plus`, `@insaidermobile-ux/pi-security-review`), `impeccable` + `deep-research` universal skills, and the `graphifyy` Python CLI (via `uv` / `pipx` / `pip`).
+- **Automatically configures `pi-web-access` + `degoog` (`web-search.json`):** sets `degoog` as the primary search provider with `searchRouting.fallbackOn`. If you provide a plain-HTTP LAN URL (like `http://192.168.1.50:4444`), it automatically sets `allowHttpBaseUrls: true` and narrows `ssrf.allowRanges` to `<ip>/32` (plus excludes slow engines if `/api/engines` is reachable).
 - **Never touches** your `auth.json`, `models.json`, `sessions/`, or existing model/provider choices.
 - **Backs up everything it modifies** (`settings.json`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `AGENTS.md`, `agents/`, `extensions/`, `skills/`, `ponytail/config.json`, and your shell rc) into `~/.pi/agent/backups/pi-stack-preinstall-<timestamp>/`.
 - **Smart-merges `settings.json`**: keeps your `defaultProvider`, `defaultModel`, `enabledModels`, `theme`, and any extra Pi packages you already installed.
@@ -90,7 +90,7 @@ Ask Pi:
 
 Pi will:
 1. Read `deep-research` + `research-bridge`.
-2. Fan out parallel `researcher` subagents using `web_search` (SearXNG) + `batch_web_fetch` + `ctx_index` so raw web pages stay out of main chat context.
+2. Fan out parallel `researcher` subagents using `web_search` (`degoog`) + `fetch_content` + `get_search_content` / `ctx_index` so raw web pages stay out of main chat context.
 3. Save and validate a thorough human report (`REPORT.md` + `sources.jsonl` / `evidence.jsonl` / `claims.jsonl`).
 4. **Automatically generate `AGENT_REFERENCE.md`** right beside it — a dense, ≤ 2,500-token, frontmatter-pinned cheat sheet (exact syntax/API tables, `DO / DO NOT` invariants, pitfalls/fixes, canonical URLs) ready to hand directly to any coding agent later.
 
@@ -118,7 +118,7 @@ Outputs go to `docs/research/YYYY-MM-DD-<slug>/` (inside a project repo) or `~/D
 - `spec-reviewer` — Read-only check that diff matches task spec (no missing reqs, no scope creep)
 - `code-reviewer` — Read-only production-readiness review (error handling, integrity, test quality)
 - `red-team` — Read-only adversarial bug + security milestone auditor (`PASS`/`BLOCK`)
-- `researcher` — Isolated web search/fetch + evidence extraction + `AGENT_REFERENCE.md` distiller
+- `researcher` — Isolated `pi-web-access` (`degoog`) search/fetch + evidence extraction + `AGENT_REFERENCE.md` distiller
 - `worker` — General-purpose isolated chore worker
 
 ---
@@ -127,7 +127,7 @@ Outputs go to `docs/research/YYYY-MM-DD-<slug>/` (inside a project repo) or `~/D
 
 Because everything is installed from stock upstream sources:
 ```bash
-pi update --all          # Updates Pi itself, all 8 Pi packages, and model catalogs
+pi update --all          # Updates Pi itself, all 7 Pi packages, and model catalogs
 npx skills update -g     # Updates impeccable and deep-research skills
 ```
 
