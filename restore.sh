@@ -96,10 +96,10 @@ restore_item() {
 # Remove newly added Pi packages BEFORE restoring settings.json so `pi remove` finds them cleanly
 if [ "$REMOVE_PACKAGES" -eq 1 ] && [ -f "$BACKUP_DIR/added-packages.json" ]; then
   info "Removing Pi packages newly installed by install.sh..."
-  while IFS= read -r pkg; do
+  while IFS= read -r pkg <&3; do
     [ -z "$pkg" ] && continue
-    pi remove "$pkg" || warn "Could not remove $pkg (may already be absent)"
-  done < <(node -e '
+    pi remove "$pkg" </dev/null || warn "Could not remove $pkg (may already be absent)"
+  done 3< <(node -e '
     for (const p of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))) console.log(p);
   ' "$BACKUP_DIR/added-packages.json")
 fi
@@ -130,25 +130,20 @@ restore_item "pi/extensions" "$PI_AGENT_DIR/extensions"
 restore_item "pi/skills" "$PI_AGENT_DIR/skills"
 restore_item "ponytail/config.json" "$PONYTAIL_CFG"
 
-# Only restore/remove pi/degoog if install.sh started one OR a pre-existing directory was backed up
-if [ -f "$BACKUP_DIR/started-degoog.txt" ] && [ "$(cat "$BACKUP_DIR/started-degoog.txt")" = "1" ]; then
-  if existed "pi/degoog"; then
-    restore_item "pi/degoog" "$PI_AGENT_DIR/degoog"
-  fi
-elif existed "pi/degoog"; then
+if existed "pi/degoog"; then
   restore_item "pi/degoog" "$PI_AGENT_DIR/degoog"
 fi
 
 if [ "$REMOVE_SKILLS" -eq 1 ] && [ -f "$BACKUP_DIR/added-skills.json" ]; then
   info "Removing universal skills newly installed by install.sh..."
-  while IFS= read -r skill; do
+  while IFS= read -r skill <&3; do
     [ -z "$skill" ] && continue
     if command -v npx >/dev/null 2>&1; then
-      npx -y skills remove "$skill" -g -y >/dev/null 2>&1 || true
+      npx -y skills remove "$skill" -g -y </dev/null >/dev/null 2>&1 || true
     fi
     rm -rf "$AGENTS_SKILLS_DIR/$skill"
     ok "Removed skill $skill"
-  done < <(node -e '
+  done 3< <(node -e '
     for (const s of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))) console.log(s);
   ' "$BACKUP_DIR/added-skills.json")
 fi
