@@ -105,7 +105,7 @@ Just pull the latest `pi-stack` and re-run `./install.sh` — it automatically d
 | `pi-superpowers-plus` | Forward-only engineering workflow skills (12 skills), `plan_tracker`, and `subagent` tool | Stock upstream (`pi update --all`); its built-in `workflow-monitor.ts` is filtered out in favor of our local `workflow-gate.ts` |
 | `context-mode` | Sandboxed execution & FTS5 search (`ctx_execute`, `ctx_index`, `ctx_search`) to keep large logs/files/web pages out of chat | Excludes unused `ctx-upgrade` skill |
 | `graphify-pi` | Per-repo codebase knowledge graph integration (active when `graphify-out/` exists, `/graphify .`) | Ordered *after* `context-mode` & `ponytail` so prompt sections never clobber |
-| `@dietrichgebert/ponytail` | `/ponytail-review` (diff quality/bug/bloat review) & `/ponytail-audit` (whole-repo audit) | Set to `defaultMode: "off"` (saves ~900 tokens/turn & avoids TDD/UI conflicts); core anti-overengineering rules distilled into `APPEND_SYSTEM.md` |
+| `@dietrichgebert/ponytail` | Minimal-diff discipline (`defaultMode: "full"`), plus `/ponytail-review` (diff quality/bug/bloat review) & `/ponytail-audit` (whole-repo audit) | Cuts code bloat and unnecessary file reads; `APPEND_SYSTEM.md` explicitly overrides its "no dep for a few lines" rule on security/non-trivial domains (parsers, evaluators, crypto, ML) |
 | `pi-chrome-dev-tools` | 19 Playwright/Chrome browser automation & visual debugging tools | **Lazy-loaded** by `lazy-browser-tools.ts` (~3,500 tokens → ~60 tokens idle; loads on demand!) |
 | `@insaidermobile-ux/pi-security-review` | Multi-agent adversarial security audit (`/security-review`, `/security-review full`) with affirmer + challenger verification & findings store | Command-only (0 idle prompt tokens) |
 | `pi-web-access` | Unified `web_search` (routed to **degoog**), `fetch_content` (URL/PDF/GitHub/video), `get_search_content`, and `source_check` | Self-hosted local `degoog` by default + local chunked search |
@@ -115,7 +115,7 @@ Just pull the latest `pi-stack` and re-run `./install.sh` — it automatically d
 - **`impeccable`** (`~/.agents/skills/`) — Frontend/UI design craft skill, activated *only* on UI/frontend tasks (zero overhead on backend/CLI work).
 - **`deep-research` + `research-bridge`** — Citation-tracked multi-source research pipeline wired to Pi's native web tools, automatically generating **both** a human-readable `REPORT.md` and a compact (≤ 2,500-token) machine-dense **`AGENT_REFERENCE.md`** for AI agents. (`research-bridge` uses `disable-model-invocation: true` → 0 idle catalog tokens.)
 - **`extensions/lazy-browser-tools.ts`** — Defers all 19 `chrome_*` tools at startup behind one `browser_tools` toggle tool and `/browser-tools [on|off|status]`.
-- **`extensions/workflow-gate.ts`** — Red-team-hardened replacement for `pi-superpowers-plus`'s `workflow-monitor.ts`: live footer phase strip (`✓brainstorm → ✓plan → ✓execute → ✓verify → ✓review → ✓finish`), exit-code-verified test detection across JS/TS/Python/Go/Rust/shell runners, conjunctive `red-team`/`code-reviewer` verdict gating, automatic invalidation on post-review edits, zero accidental resets, and zero system-prompt tokens.
+- **`extensions/workflow-gate.ts`** — Red-team-hardened replacement for `pi-superpowers-plus`'s `workflow-monitor.ts`: live footer phase strip (`✓brainstorm → ✓plan → ✓execute → ✓verify → ✓review → ✓finish`), active `tool_call` gating (enforcing Brainstorm → User Approval before editing code/tests on features, blocking `bash` write-smuggling during approval, allowing immediate Red-TDD on 1-file trivial fixes and `systematic-debugging` on bug investigations, plus interactive `ctx.ui.select` overrides in TUI), exit-code-verified test detection across JS/TS/Python (`uv run`/`poetry run`)/Go/Rust/shell/custom-path runners, browser JS/Canvas UI detection, post-test UI & Red-Team next-step guidance, conjunctive `red-team`/`code-reviewer` verdict gating, automatic invalidation on post-review edits, zero accidental resets, and zero idle system-prompt tokens.
 - **`APPEND_SYSTEM.md` & `AGENTS.md`** — Appends cleanly to Pi's native system prompt (instead of replacing it with `SYSTEM.md`), preserving prompt prefix caching (~99% cache hit rate on repeat turns).
 - **6 Isolated Subagents (`~/.pi/agent/agents/`)** — `implementer`, `spec-reviewer`, `code-reviewer`, `red-team`, `researcher`, and `worker`. All omit `model:` so they automatically inherit **your** configured `defaultModel`.
 
@@ -178,7 +178,7 @@ Pi saves a citation-verified human report (`REPORT.md` + `sources.jsonl` / `evid
 | `/browser-tools [on\|off\|status]` | Manually toggle the 19 Chrome DevTools browser tools |
 | `/security-review [full\|cancel]` | Multi-agent adversarial security audit (diff or whole repo) |
 | `/ponytail-review` / `/ponytail-audit` | Diff or whole-repo quality, bug, and bloat audit |
-| `/ponytail [lite\|full\|ultra\|off]` | Temporarily enable Ponytail's minimal-diff mode |
+| `/ponytail [lite\|full\|ultra\|off]` | Switch Ponytail's minimal-diff intensity (default: `full`) |
 | `/skill:impeccable` | Force-load the UI/UX design craft skill |
 | `/skill:deep-research` | Force-load the dual Human + Bot deep research workflow |
 | `/skill:ctx-stats` / `/skill:ctx-doctor` | Check `context-mode` token savings or diagnose issues |

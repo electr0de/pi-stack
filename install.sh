@@ -151,9 +151,11 @@ write_state_json() {
 }
 
 INSTALL_COMPLETE=0
+PI_INSTALL_CWD=""
 on_exit() {
   local exit_code=$?
   trap - EXIT
+  [ -n "${PI_INSTALL_CWD:-}" ] && rm -rf "$PI_INSTALL_CWD" 2>/dev/null || true
   if [ "$exit_code" -eq 0 ] || [ "$INSTALL_COMPLETE" -eq 1 ]; then
     return 0
   fi
@@ -800,6 +802,7 @@ STACK_PACKAGES=(
 INSTALLED_NEW_PACKAGES=()
 if [ "$SKIP_PACKAGES" -eq 0 ]; then
   info "Installing Pi packages..."
+  PI_INSTALL_CWD="$(mktemp -d)"
   for pkg in "${STACK_PACKAGES[@]}"; do
     pkg_dir="${pkg#npm:}"
     had_baseline="$(node -e '
@@ -814,9 +817,11 @@ if [ "$SKIP_PACKAGES" -eq 0 ]; then
     else
       info "Installing $pkg..."
       LAST_ERROR_HINT="Check network/npm connectivity and run: pi install $pkg"
-      pi install "$pkg"
+      (cd "$PI_INSTALL_CWD" && pi install "$pkg" </dev/null)
     fi
   done
+  rm -rf "$PI_INSTALL_CWD"
+  PI_INSTALL_CWD=""
 fi
 
 node -e '

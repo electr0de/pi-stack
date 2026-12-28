@@ -46,7 +46,7 @@ echo "==> Running full isolated install + failure/recovery + rollback test..."
     printf "FRIEND ORIGINAL SYSTEM PROMPT\n" > "$HOME/.pi/agent/SYSTEM.md"
     printf "FRIEND ORIGINAL AGENTS NOTES\n" > "$HOME/.pi/agent/AGENTS.md"
     printf "FRIEND OLD GRAPHIFY SKILL\n" > "$HOME/.pi/agent/skills/graphify/SKILL.md"
-    printf "{\"defaultMode\":\"full\"}\n" > "$HOME/.config/ponytail/config.json"
+    printf "{\"defaultMode\":\"lite\"}\n" > "$HOME/.config/ponytail/config.json"
     printf "# friend bashrc\nexport EDITOR=vim\n" > "$HOME/.bashrc"
     cat <<EOF > "$HOME/.pi/agent/settings.json"
 {
@@ -130,7 +130,7 @@ EOF
         throw new Error("pi-superpowers-plus must exclude workflow-monitor.ts");
       }
       const p = JSON.parse(fs.readFileSync(process.env.HOME + "/.config/ponytail/config.json", "utf8"));
-      if (p.defaultMode !== "off") throw new Error("ponytail defaultMode must be off");
+      if (p.defaultMode !== "full") throw new Error("ponytail defaultMode must be full");
       console.log("OK: settings.json, state.json, web-search.json, & ponytail verified");
     '\''
 
@@ -168,7 +168,7 @@ EOF
     grep -qxF "FRIEND ORIGINAL SYSTEM PROMPT" "$HOME/.pi/agent/SYSTEM.md"
     grep -qxF "FRIEND ORIGINAL AGENTS NOTES" "$HOME/.pi/agent/AGENTS.md"
     grep -qxF "FRIEND OLD GRAPHIFY SKILL" "$HOME/.pi/agent/skills/graphify/SKILL.md"
-    grep -q "\"defaultMode\":\"full\"" "$HOME/.config/ponytail/config.json"
+    grep -q "\"defaultMode\":\"lite\"" "$HOME/.config/ponytail/config.json"
     grep -q "npm:friend-custom-pkg" "$HOME/.pi/agent/settings.json"
     ! grep -q "context-mode" "$HOME/.pi/agent/settings.json"
     test ! -e "$HOME/.pi/agent/APPEND_SYSTEM.md"

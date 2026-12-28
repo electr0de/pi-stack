@@ -22,6 +22,8 @@ export interface WorkflowGateState {
   redRunObserved: boolean;
   tddWarned: boolean;
   branchWarned: boolean;
+  brainstormApproved: boolean;
+  trivialBypass?: boolean;
   planTotalTasks: number;
   planCompletedIndices: number[];
   lastTestCommand?: string;
@@ -52,6 +54,7 @@ const CONFIG_BASENAMES = new Set([
 
 const SKILL_TO_PHASE: Record<string, Phase> = {
   brainstorming: "brainstorm",
+  "systematic-debugging": "brainstorm",
   "writing-plans": "plan",
   "executing-plans": "execute",
   "subagent-driven-development": "execute",
@@ -66,20 +69,20 @@ const REVIEWER_AGENTS = new Set(["red-team", "code-reviewer", "spec-reviewer"]);
 
 // Anchored to command position (after splitting compound commands & stripping env prefixes)
 const TEST_COMMAND_HEAD_PATTERNS: RegExp[] = [
-  /^(?:npm|pnpm|yarn|bun)\s+(?:-r\s+)?(?:run\s+)?test(?:\s|$)/i,
-  /^(?:npx|pnpm\s+exec|bunx)\s+(?:vitest|jest|mocha|ava|playwright|cypress)(?:\s|$)/i,
+  /^(?:\S*\/)?(?:npm|pnpm|yarn|bun)\s+(?:-r\s+)?(?:run\s+)?test(?:\s|$)/i,
+  /^(?:\S*\/)?(?:npx|pnpm\s+exec|bunx)\s+(?:vitest|jest|mocha|ava|playwright|cypress)(?:\s|$)/i,
   /^(?:\S*\/)?(?:vitest|jest|pytest|rspec|phpunit|ctest|bats)(?:\s|$)/i,
-  /^python3?\s+-m\s+(?:unittest|pytest)(?:\s|$)/i,
-  /^go\s+test(?:\s|$)/i,
-  /^cargo\s+test(?:\s|$)/i,
-  /^dotnet\s+test(?:\s|$)/i,
-  /^(?:mvn|gradle|\.\/gradlew)\s+test(?:\s|$)/i,
-  /^mix\s+test(?:\s|$)/i,
-  /^zig\s+build\s+test(?:\s|$)/i,
-  /^make\s+test(?:\s|$)/i,
-  /^node\s+(?:--[a-z0-9-]+\s+)*--test(?:\s|$)/i,
-  /^node\s+(?:--[a-z0-9-]+\s+)*(?:[^\s;|&]*\/)?tests?\/[^\s;|&]+\.(?:m?js|cjs|ts)(?:\s|$)/i,
-  /^node\s+(?:--[a-z0-9-]+\s+)*[^\s;|&]*\.test\.(?:m?js|cjs|ts)(?:\s|$)/i,
+  /^(?:\S*\/)?python3?(?:\.\d+)?\s+-m\s+(?:unittest|pytest)(?:\s|$)/i,
+  /^(?:\S*\/)?go\s+test(?:\s|$)/i,
+  /^(?:\S*\/)?cargo\s+test(?:\s|$)/i,
+  /^(?:\S*\/)?dotnet\s+test(?:\s|$)/i,
+  /^(?:\S*\/)?(?:mvn|gradle|\.\/gradlew)\s+test(?:\s|$)/i,
+  /^(?:\S*\/)?mix\s+test(?:\s|$)/i,
+  /^(?:\S*\/)?zig\s+build\s+test(?:\s|$)/i,
+  /^(?:\S*\/)?make\s+test(?:\s|$)/i,
+  /^(?:\S*\/)?node\s+(?:--[a-z0-9-]+\s+)*--test(?:\s|$)/i,
+  /^(?:\S*\/)?node\s+(?:--[a-z0-9-]+\s+)*(?:[^\s;|&]*\/)?tests?\/[^\s;|&]+\.(?:m?js|cjs|ts)(?:\s|$)/i,
+  /^(?:\S*\/)?node\s+(?:--[a-z0-9-]+\s+)*[^\s;|&]*\.test\.(?:m?js|cjs|ts)(?:\s|$)/i,
   /^(?:(?:bash|sh)\s+)?(?:\.\/)?(?:[^\s;|&]*\/)?test[^\s;|&]*\.sh(?:\s|$)/i,
 ];
 
@@ -139,6 +142,8 @@ export function createInitialState(): WorkflowGateState {
     redRunObserved: false,
     tddWarned: false,
     branchWarned: false,
+    brainstormApproved: false,
+    trivialBypass: false,
     planTotalTasks: 0,
     planCompletedIndices: [],
   };
@@ -191,6 +196,15 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
   boolField("redRunObserved");
   boolField("tddWarned");
   boolField("branchWarned");
+  boolField("brainstormApproved");
+  boolField("trivialBypass");
+  // Backward compatibility: older v1 state files already past brainstorm default to approved
+  if (
+    typeof obj.brainstormApproved !== "boolean" &&
+    (base.codeEdited || base.phases.execute !== "pending" || base.phases.plan !== "pending")
+  ) {
+    base.brainstormApproved = true;
+  }
 
   if (typeof obj.planTotalTasks === "number" && Number.isInteger(obj.planTotalTasks) && obj.planTotalTasks >= 0) {
     base.planTotalTasks = obj.planTotalTasks;
@@ -267,7 +281,10 @@ export function isCodeFile(relPath: string): boolean {
 }
 
 export function isUiFile(relPath: string): boolean {
-  return UI_EXTS.has(path.extname(relPath.toLowerCase()));
+  const lower = relPath.toLowerCase();
+  if (UI_EXTS.has(path.extname(lower))) return true;
+  if (isTestFile(lower)) return false;
+  return /(^|\/)(?:public|static|frontend|components|pages|views)\/.*\.(?:m?js|ts)$/i.test(lower);
 }
 
 /**
@@ -329,12 +346,28 @@ function splitCommandSegments(command: string): string[] {
   if (cur.trim()) segments.push(cur.trim());
 
   return segments.map((seg) => {
-    // Strip leading subshell paren, `env`, and inline `VAR=VALUE` prefixes
-    let s = seg.replace(/^\(\s*/, "");
+    // Strip leading/trailing subshell parens, `env`, inline `VAR=VALUE`, and runner wrappers
+    let s = seg.replace(/^\(\s*/, "").replace(/\s*\)+$/, "");
     while (true) {
-      const next = s
+      let next = s
         .replace(/^env\s+(?:-[a-zA-Z0-9]+\s+)*/, "")
-        .replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/, "");
+        .replace(/^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/, "")
+        .replace(/^bundle\s+exec\s+/i, "");
+      const runnerMatch = next.match(/^(?:\S*\/)?(?:uv|poetry|pipenv|pdm|hatch)\s+run\s+(.*)$/i);
+      if (runnerMatch) {
+        let rest = runnerMatch[1];
+        while (true) {
+          const stripped = rest
+            .replace(/^--\s+/, "")
+            .replace(/^--(?:extra|group|with|with-editable|directory|project|python|package|env-file)\s+\S+\s+/i, "")
+            .replace(/^-[a-zA-Z]\s+(?=(?:-[a-zA-Z]|--))/i, "")
+            .replace(/^--[a-z0-9-]+(?:=\S+)?\s+/i, "")
+            .replace(/^-[qvs]\s+/i, "");
+          if (stripped === rest) break;
+          rest = stripped;
+        }
+        next = rest;
+      }
       if (next === s) break;
       s = next;
     }
@@ -377,9 +410,16 @@ function firstPipeStage(segment: string): { stage: string; piped: boolean } {
 export function isExitCodeAuthoritative(command: string): boolean {
   const raw = String(command || "").trim();
   if (!raw || /(?:^|[^&])&\s*$/.test(raw)) return false;
+  if (/[;\n]|\|\|/.test(raw)) return false;
   const segments = splitCommandSegments(raw);
-  if (segments.length !== 1) return false;
-  return !firstPipeStage(segments[0]).piped;
+  if (segments.length === 1) {
+    return !firstPipeStage(segments[0]).piped;
+  }
+  // Allow `cd <dir> && <single-test-cmd>` (pure && chain with no pipes/semicolons/or)
+  if (segments.length === 2 && /^cd\s+\S+/.test(segments[0])) {
+    return !firstPipeStage(segments[1]).piped;
+  }
+  return false;
 }
 
 function stripQuotesAndComments(stage: string): string {
@@ -544,14 +584,19 @@ export function classifyReviewVerdict(text: string, exitCode?: number): "pass" |
   }
 
   // Reject contradicting blocker trailers on subsequent lines after `Verdict: PASS`
+  // (ignoring explicit same-line zero-count phrases like "No CRITICAL, HIGH, or MEDIUM findings" or "no blocking issues")
   const trailer = body.slice(lastMatch.endIndex).trim();
-  if (
-    trailer &&
-    /\b(?:BLOCK(?:ED|ING)?|CHANGES\s+REQUESTED|DO\s+NOT\s+MERGE|REJECT(?:ED)?|CRITICAL)\b/i.test(
-      trailer,
-    )
-  ) {
-    return "block";
+  if (trailer) {
+    const scrubbed = trailer.replace(
+      /\b(?:no|zero|0|none|without)[ \t]+(?:[a-z0-9_/, \t-]{0,35})?\b(?:blocking|critical)[ \t]+(?:(?:or|and|,)[ \t]+[a-z \t,]{0,25})?(?:issues?|findings?|bugs?|vulnerabilities|errors?|blockers?)\b/gi,
+      "",
+    );
+    if (
+      /\b(?:BLOCK(?:ED|ING)?|CHANGES\s+REQUESTED|DO\s+NOT\s+MERGE|REJECT(?:ED)?)\b/i.test(scrubbed) ||
+      /^\s*(?:#{1,6}\s+|[-*]\s+)?[*`]*CRITICAL[*`]*\s*(?:[:—-]|$)/im.test(scrubbed)
+    ) {
+      return "block";
+    }
   }
 
   return "pass";
@@ -599,6 +644,160 @@ export function detectGitGateAction(command: string): GitGateAction {
     }
   }
   return detected;
+}
+
+function isAllowedSafeWriteTarget(rawTarget: string): boolean {
+  const unquoted = rawTarget.replace(/^['"]|['"]$/g, "").trim();
+  if (!unquoted) return false;
+  if (unquoted === "/dev/null") return true;
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(unquoted) || /[$`*?~]/.test(unquoted)) return false;
+  if (unquoted.startsWith("/tmp/")) return true;
+  if (/^(?:\.\/)?docs\/plans\/[^/\s]+$/.test(unquoted)) return true;
+  return false;
+}
+
+function readShellToken(str: string, start: number): { token: string; next: number } {
+  let i = start;
+  while (i < str.length && /[ \t]/.test(str[i])) i += 1;
+  let token = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  while (i < str.length) {
+    const ch = str[i];
+    if (escaped) {
+      token += ch;
+      escaped = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaped = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      i += 1;
+      continue;
+    }
+    if (!inSingle && !inDouble && /[\s;|&<>]/.test(ch)) break;
+    token += ch;
+    i += 1;
+  }
+  return { token, next: i };
+}
+
+export function isRepoFileWriteBash(command: string): boolean {
+  const raw = String(command || "");
+  if (!raw.trim()) return false;
+
+  // Scan outside single/double quotes for output redirections (`>`, `>>`, `&>`) and build quote-stripped view
+  let unquoted = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (escaped) {
+      escaped = false;
+      if (!inSingle && !inDouble) unquoted += ch;
+      continue;
+    }
+    if (ch === "\\" && !inSingle) {
+      escaped = true;
+      continue;
+    }
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      if (!inSingle) unquoted += "__Q__";
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      if (!inDouble) unquoted += "__Q__";
+      continue;
+    }
+    if (inSingle || inDouble) continue;
+
+    if (ch === ">") {
+      const nextCh = raw[i + 1] ?? "";
+      // Ignore fd duplication like `2>&1`, `>&2`, `>&-`
+      if (nextCh === "&") {
+        i += 1;
+        unquoted += " ";
+        continue;
+      }
+      let targetStart = i + 1;
+      if (nextCh === ">") targetStart += 1;
+      const { token, next } = readShellToken(raw, targetStart);
+      if (!isAllowedSafeWriteTarget(token)) return true;
+      i = next - 1;
+      unquoted += " ";
+      continue;
+    }
+    unquoted += ch;
+  }
+
+  // Check `tee` arguments across every top-level command/pipeline segment
+  const segs = splitCommandSegments(raw);
+  for (const seg of segs) {
+    const parts: string[] = [];
+    let cur = "";
+    let s1 = false;
+    let s2 = false;
+    let esc = false;
+    for (let i = 0; i < seg.length; i += 1) {
+      const c = seg[i];
+      if (esc) { cur += c; esc = false; continue; }
+      if (c === "\\" && !s1) { cur += c; esc = true; continue; }
+      if (c === "'" && !s2) { s1 = !s1; cur += c; continue; }
+      if (c === '"' && !s1) { s2 = !s2; cur += c; continue; }
+      if (!s1 && !s2 && c === "|" && seg[i + 1] !== "|") {
+        parts.push(cur.trim());
+        cur = "";
+        continue;
+      }
+      cur += c;
+    }
+    if (cur.trim()) parts.push(cur.trim());
+
+    for (const stage of parts) {
+      const m = stage.match(/^(?:\S*\/)?tee(?:\s+(.*))?$/);
+      if (!m) continue;
+      let idx = 0;
+      const argStr = m[1] || "";
+      while (idx < argStr.length) {
+        const { token, next } = readShellToken(argStr, idx);
+        if (next === idx) break;
+        idx = next;
+        if (!token || token.startsWith("-")) continue;
+        if (!isAllowedSafeWriteTarget(token)) return true;
+      }
+    }
+  }
+
+  if (/\bsed\s+(?:-[a-zA-Z]*i\b|--in-place\b)/.test(unquoted)) return true;
+  if (/\bperl\s+-[a-zA-Z]*i\b/.test(unquoted)) return true;
+  if (/(?:^|[;&|])\s*(?:git\s+apply|patch)\b/.test(unquoted)) return true;
+
+  // Catch inline interpreter writes (`python3 -c "...open(...,'w')..."`, `node -e "...writeFileSync..."`)
+  if (
+    /(?:^|[;&|\s])(?:\S*\/)?(?:python3?(?:\.\d+)?|node|ruby|perl)\s+(?:-[a-zA-Z]+\s+)*-[ce]\b/.test(
+      unquoted,
+    ) &&
+    (/\b(?:writeFileSync|writeFile|write_text|write_bytes)\s*\(/.test(raw) ||
+      /\bopen\s*\([^)]*,\s*["'][wax+]/.test(raw))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export class WorkflowGate {
@@ -688,15 +887,32 @@ export class WorkflowGate {
   }
 
   onInput(text: string): boolean {
+    let changed = false;
+    // A subsequent user turn after brainstorming/planning was already active counts as user approval/response
+    if (
+      !this.state.brainstormApproved &&
+      (this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending")
+    ) {
+      this.state.brainstormApproved = true;
+      if (this.state.phases.brainstorm === "active") {
+        this.state.phases.brainstorm = "complete";
+      }
+      changed = true;
+    }
+
     const skill = parseSkillFromText(text);
-    if (!skill) return false;
+    if (!skill) return changed;
     if (skill === "security-review") {
       this.state.lastReviewSource = "/security-review";
-      return this.advanceForward("review", false);
+      return this.advanceForward("review", false) || changed;
     }
     const phase = SKILL_TO_PHASE[skill];
-    if (!phase) return false;
-    return this.advanceForward(phase, false);
+    if (!phase) return changed;
+    // Only auto-approve systematic-debugging when starting a bug investigation (never as a backdoor after brainstorming!)
+    if (skill === "systematic-debugging" && this.state.phases.brainstorm === "pending") {
+      this.state.brainstormApproved = true;
+    }
+    return this.advanceForward(phase, false) || changed;
   }
 
   onSkillRead(rawPath: string): boolean {
@@ -704,6 +920,10 @@ export class WorkflowGate {
     if (!skill) return false;
     const phase = SKILL_TO_PHASE[skill];
     if (!phase) return false;
+    // Only auto-approve systematic-debugging when starting a bug investigation (never as a backdoor after brainstorming!)
+    if (skill === "systematic-debugging" && this.state.phases.brainstorm === "pending") {
+      this.state.brainstormApproved = true;
+    }
     return this.advanceForward(phase, false);
   }
 
@@ -845,6 +1065,21 @@ export class WorkflowGate {
       if (passed) {
         this.state.verified = true;
         this.advanceForward("verify", true);
+        if (this.state.codeEdited) {
+          if (this.state.uiEdited && !this.state.browserVerified) {
+            warnings.push(
+              "ℹ️ WORKFLOW GATE [NEXT: UI VERIFY]: UI/Canvas files changed. Enable browser_tools({ enabled: true }) and verify rendered UI + 0 console errors via chrome_navigate + chrome_snapshot/chrome_execute_js, then disable browser_tools.",
+            );
+          }
+          if (
+            !this.state.reviewed &&
+            (this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending")
+          ) {
+            warnings.push(
+              'ℹ️ WORKFLOW GATE [NEXT: RED-TEAM REVIEW]: Tests are green, review is still pending. Dispatch subagent({ agent: "red-team", task: "..." }) against your diff and callers before claiming done.',
+            );
+          }
+        }
       } else {
         this.state.verified = false;
         this.state.redRunObserved = true;
@@ -898,6 +1133,87 @@ export class WorkflowGate {
       return true;
     }
     return false;
+  }
+
+  checkToolCall(
+    toolName: string,
+    input: Record<string, unknown>,
+    cwd: string,
+  ): { gate: "brainstorm" | "approval" | "verify" | "ui"; reason: string } | null {
+    if (toolName === "write" || toolName === "edit") {
+      const rel = toRepoRelative(String(input.path ?? ""), cwd);
+      if (!rel) return null;
+      if (rel.startsWith("docs/plans/") || !isCodeFile(rel)) {
+        return null;
+      }
+      const awaitingApproval =
+        (this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending") &&
+        !this.state.brainstormApproved &&
+        !this.state.trivialBypass;
+      if (awaitingApproval) {
+        return {
+          gate: "approval",
+          reason:
+            "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Brainstorming/planning started in this turn, so code and test edits are locked until the user replies to approve your approach. " +
+            "STOP editing files now — present 2–3 concrete approaches with trade-offs (preferring small battle-tested libraries for parsers/evaluators/crypto/ML), your recommendation, and any clarifying questions, then wait for the user's reply. " +
+            "(Do not inspect workflow-gate.ts.)",
+        };
+      }
+      if (isTestFile(rel)) {
+        return null;
+      }
+      const noThinkingYet =
+        this.state.phases.brainstorm === "pending" &&
+        this.state.phases.plan === "pending" &&
+        !this.state.testFileTouched &&
+        !this.state.redRunObserved &&
+        !this.state.trivialBypass;
+      if (noThinkingYet) {
+        return {
+          gate: "brainstorm",
+          reason:
+            "⚠️ WORKFLOW GATE [BRAINSTORM REQUIRED]: Source code edit blocked because brainstorm has not started. " +
+            "For any feature, multi-file, or architectural change, READ the `brainstorming` skill (exact <location> from <available_skills>), present 2–3 approaches with trade-offs (preferring battle-tested libraries for parsers/evaluators/crypto/ML), and wait for approval. " +
+            "For a bug investigation, READ `systematic-debugging` first. For a genuinely trivial 1-file fix, write/run a failing test file first (Red TDD). (Do not inspect workflow-gate.ts.)",
+        };
+      }
+      return null;
+    }
+
+    if (toolName === "bash") {
+      const command = String(input.command ?? "");
+      const awaitingApproval =
+        (this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending") &&
+        !this.state.brainstormApproved &&
+        !this.state.trivialBypass;
+      if (awaitingApproval && isRepoFileWriteBash(command)) {
+        return {
+          gate: "approval",
+          reason:
+            "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Writing repo files via bash is also locked until the user replies to approve your brainstorm approach. " +
+            "STOP editing files now — present your 2–3 approaches with trade-offs and wait for the user's reply.",
+        };
+      }
+      const gateAction = detectGitGateAction(command);
+      if (gateAction && this.state.codeEdited && !this.state.verified) {
+        return {
+          gate: "verify",
+          reason: `⚠️ WORKFLOW GATE [VERIFY REQUIRED]: Blocked \`${gateAction}\` with unverified code edits. Run the test suite via native bash and observe 0 failures first.`,
+        };
+      }
+      if (
+        (gateAction === "commit" || gateAction === "merge" || gateAction === "push" || gateAction === "pr") &&
+        this.state.uiEdited &&
+        !this.state.browserVerified
+      ) {
+        return {
+          gate: "ui",
+          reason: `⚠️ WORKFLOW GATE [UI VERIFY REQUIRED]: Blocked \`${gateAction}\` after UI/HTML/CSS/Canvas edits without browser verification. Call browser_tools({ enabled: true }) and visually inspect via chrome_navigate + chrome_snapshot/chrome_execute_js first.`,
+        };
+      }
+    }
+
+    return null;
   }
 
   onSubagentResult(
@@ -1070,6 +1386,10 @@ function extractText(content: Array<{ type: string; text?: string }> | undefined
 }
 
 export default function workflowGateExtension(pi: ExtensionAPI) {
+  // Subagents (implementer, worker, red-team, etc.) stand down from the orchestrator's lifecycle
+  // and must never be deadlocked by workflow gates or clobber the orchestrator's .pi/workflow-gate.json.
+  if (process.env.PI_TDD_GUARD_VIOLATIONS_FILE) return;
+
   let cwd = process.cwd();
   let gate = new WorkflowGate(loadState(cwd));
 
@@ -1096,10 +1416,49 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
   }
 
   pi.on("input", async (event, ctx) => {
+    // Ignore synthetic messages injected by extensions (e.g., Ponytail slash aliases)
+    if ((event as any)?.source === "extension") return;
     const text = String(event?.text ?? "");
     if (gate.onInput(text)) {
       persistAndSync(ctx);
     }
+  });
+
+  pi.on("tool_call", async (event, ctx) => {
+    const check = gate.checkToolCall(event.toolName, (event.input ?? {}) as Record<string, unknown>, cwd);
+    if (!check) return;
+
+    if (ctx?.hasUI && typeof ctx?.ui?.select === "function") {
+      const label =
+        check.gate === "brainstorm"
+          ? "Workflow Gate: Editing source code before Brainstorm/Plan. Allow?"
+          : check.gate === "approval"
+            ? "Workflow Gate: Brainstorming started — approve approach and allow edits now?"
+            : check.gate === "ui"
+              ? "Workflow Gate: Committing UI changes without Chrome verification. Allow?"
+              : "Workflow Gate: Committing/merging with unverified edits. Allow?";
+      const allowLabel =
+        check.gate === "brainstorm"
+          ? "Allow — trivial 1-file fix (skip brainstorm)"
+          : check.gate === "approval"
+            ? "Allow — approve and edit now"
+            : "Allow anyway (override gate)";
+      const choice = await ctx.ui.select(label, ["Block — follow workflow gate", allowLabel]);
+      if (choice === allowLabel) {
+        if (check.gate === "brainstorm") {
+          gate.state.trivialBypass = true;
+          persistAndSync(ctx);
+        } else if (check.gate === "approval") {
+          gate.state.brainstormApproved = true;
+          persistAndSync(ctx);
+        } else if (check.gate === "ui") {
+          gate.state.browserVerified = true;
+          persistAndSync(ctx);
+        }
+        return;
+      }
+    }
+    return { block: true, reason: check.reason };
   });
 
   pi.on("tool_result", async (event, ctx) => {
@@ -1201,6 +1560,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         target = PHASES[Math.min(curIdx + 1, PHASES.length - 1)];
       }
       if (target) {
+        if (PHASES.indexOf(target) >= PHASES.indexOf("execute")) {
+          gate.state.brainstormApproved = true;
+        }
         gate.advanceForward(target, false);
         persistAndSync(ctx);
         ctx?.ui?.notify?.(`Workflow gate advanced to ${target}.`, "info");

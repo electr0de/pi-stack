@@ -20,6 +20,8 @@ REMOVE_PACKAGES=0
 REMOVE_SKILLS=0
 REMOVE_EXTRAS=0
 ASSUME_YES=0
+PI_REMOVE_CWD=""
+trap '[ -n "${PI_REMOVE_CWD:-}" ] && rm -rf "$PI_REMOVE_CWD" 2>/dev/null || true' EXIT
 
 usage() {
   cat <<'EOF'
@@ -115,12 +117,15 @@ restore_item() {
 # Remove newly added Pi packages BEFORE restoring settings.json so `pi remove` finds them cleanly
 if [ "$REMOVE_PACKAGES" -eq 1 ] && [ -f "$TRACKING_DIR/added-packages.json" ]; then
   info "Removing Pi packages newly installed by install.sh..."
+  PI_REMOVE_CWD="$(mktemp -d)"
   while IFS= read -r pkg <&3; do
     [ -z "$pkg" ] && continue
-    pi remove "$pkg" </dev/null || warn "Could not remove $pkg (may already be absent)"
+    (cd "$PI_REMOVE_CWD" && pi remove "$pkg" </dev/null) || warn "Could not remove $pkg (may already be absent)"
   done 3< <(node -e '
     for (const p of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))) console.log(p);
   ' "$TRACKING_DIR/added-packages.json")
+  rm -rf "$PI_REMOVE_CWD"
+  PI_REMOVE_CWD=""
 fi
 
 # Stop & remove local degoog stack if started by install.sh (or if leftover under ~/.pi/agent/degoog)

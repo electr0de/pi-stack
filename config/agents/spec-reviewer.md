@@ -30,4 +30,5 @@ One row per requirement: `requirement | evidence (file:line) | MATCH|MISSING|PAR
 Then:
 - **Scope creep:** bullet list with file:line, or "none"
 - **Wrong-assertion tests:** bullet list with file:line and why, or "none"
-- **Verdict:** `MATCH` or `GAPS` (with the single most important gap)
+- If Ponytail asks for a `Skipped:` / `Risk:` line, place it BEFORE the verdict.
+- **Final line (MUST be the very last line of your reply):** `Verdict: MATCH` or `Verdict: GAPS` (with the single most important gap).

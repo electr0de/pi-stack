@@ -35,4 +35,5 @@ whom.
   smallest correct fix.
 - **Important** — real defect on a plausible path.
 - **Minor** — worth noting, not blocking.
-- **Verdict:** `APPROVE` / `CHANGES REQUESTED` (Critical or Important open).
+- If Ponytail asks for a `Skipped:` / `Risk:` line, place it BEFORE the verdict.
+- **Final line (MUST be the very last line of your reply):** `Verdict: APPROVE` or `Verdict: CHANGES REQUESTED` (Critical or Important open).
