@@ -1,8 +1,99 @@
 # Pi Optimized Stack
 
-A lean, harmonious, low-context-bloat configuration bundle for the [Pi coding agent](https://pi.dev) (`pi`), combining disciplined engineering workflows, codebase knowledge graphs, context compression, lazy-loaded browser automation, UI design craft, adversarial red-team/security reviews, self-hosted `degoog` web search, and dual-audience (Human + Bot) deep research.
+A lean, harmonious, low-context-bloat, **Local-First by Default** configuration bundle for the [Pi coding agent](https://pi.dev) (`pi`), combining disciplined engineering workflows, local codebase knowledge graphs, local context compression, lazy-loaded browser automation, UI design craft, adversarial red-team/security reviews, self-hosted `degoog` web search, and dual-audience (Human + Bot) deep research.
 
 Everything uses **stock, updatable upstream packages and skills** — zero forked/patched plugins — and preserves your existing Pi model, provider, auth, and sessions.
+
+---
+
+## Philosophy: Local-First by Default
+
+- **Local Web Search (`degoog`):** Self-hosted local `degoog` (`http://127.0.0.1:4444`) is the **default** in both interactive and `--yes` installs. `install.sh` **never** silently falls back to public `https://degoog.org` if Docker/Podman fails — it fails loudly with exact diagnostics so you always know what happened. Public `degoog.org` is only used if you explicitly opt out (`[3]` in the wizard or `--public-degoog`).
+- **Local Knowledge Graphs (`graphify`):** AST code graphs stay 100% local inside each repo's `graphify-out/` (see [Graphify: Per-Repo Opt-In](#graphify-per-repo-opt-in-not-enabled-globally) below).
+- **Local Context Compression (`context-mode`):** Large logs, diffs, and fetched web pages are indexed locally in SQLite FTS5 instead of bloating your LLM context window.
+- **Local Backups & Safe Recovery:** Your original pre-stack config is saved as an immutable baseline backup and never overwritten on retries.
+
+---
+
+## Prerequisites (Install These Yourself First)
+
+`pi-stack` is **platform-agnostic** (Linux, immutable Linux like Bazzite/Silverblue, macOS, and WSL2). Because OS package managers differ widely, install the external system tools below first, then run `./install.sh` (which inspects your system upfront and shows you what is ready or missing before touching anything):
+
+| Tool | Needed for | How to install |
+|---|---|---|
+| **Pi CLI** (`pi >= 1.6.0`, authenticated via `pi auth`) | Core coding agent *(required)* | `npm install -g @earendil-works/pi-coding-agent && pi auth` |
+| **Node.js `>= 24.15.0`** + `npm`/`npx` | `context-mode`, `npx skills`, installer *(required)* | [nodejs.org](https://nodejs.org/) / `fnm` / `nvm` / OS package |
+| **`git`** | Skill installs & Superpowers worktrees *(required)* | `pacman -S git` / `apt install git` / `dnf install git` / Xcode CLT |
+| **Docker** (`docker compose`) **or Podman** (`podman` + `podman-compose`) | **Local self-hosted `degoog` (default)** *(skip only if using `--degoog-url` or `--public-degoog`)* | **Arch:** `sudo pacman -S podman podman-compose` (or `docker docker-compose`)<br>**Fedora / Bazzite:** Podman is built-in; add `uv tool install podman-compose`<br>**Ubuntu / Debian:** [Docker Engine](https://docs.docker.com/engine/install/) or `sudo apt install podman podman-compose`<br>**macOS:** `brew install --cask docker` (or `brew install podman podman-compose && podman machine init && podman machine start`) |
+| **Python 3.9+** + **`uv`** *(or `pipx` / `pip`)* | `graphifyy` CLI & `deep-research` validators | `curl -LsSf https://astral.sh/uv/install.sh \| sh` (or `brew install uv` / `pacman -S uv`) |
+| **Chrome / Chromium** *(optional)* | `pi-chrome-dev-tools` visual debugging | System Chrome, Chromium, or Brave |
+
+---
+
+## Installation (Interactive Wizard, Local-First, & Reversible)
+
+1. Preview tool detection and what will happen without modifying disk:
+   ```bash
+   ./install.sh --dry-run
+   ```
+2. Run the **guided interactive installer**:
+   ```bash
+   ./install.sh
+   ```
+   The installer first prints a **Tool & Environment Detection Dashboard** (checking `pi`, `node >= 24.15`, `git`, `python3`, `uv`/`pipx`/`pip`, `graphify`, real `docker` vs `podman` including `podman-docker` shims, compose availability, SELinux state, and any prior failed `pi-stack` run), then guides you through:
+   - **Degoog Search Mode:**
+     - `[1]` **Local self-hosted `degoog`** (`http://127.0.0.1:4444`) — **Default (Local-First)**. If `podman` is installed without `podman-compose`, offers to install `podman-compose` in userspace (no `sudo`).
+     - `[2]` **Existing self-hosted `degoog` URL** (e.g. LAN/Unraid server `http://192.168.1.50:4444`) — live-probes `/readyz` before proceeding.
+     - `[3]` **Public `https://degoog.org`** *(explicit opt-out; zero containers)*.
+   - **Graphify CLI:** Confirms installing `graphifyy` via `uv`/`pipx`/`pip` and wires `~/.local/bin` into your shell RC if missing.
+   - **Pre-install confirmation summary:** Reviews all planned actions before writing anything.
+
+### Non-Interactive CLI Flags
+| Flag | Behavior |
+|---|---|
+| `-y, --yes` | Non-interactive mode using **Local-First defaults** (deploys local `degoog` on `127.0.0.1:4444`; **fails loudly** with OS install instructions if Docker/Podman + Compose is missing) |
+| `--auto-degoog` | Explicitly select local self-hosted `degoog` (`127.0.0.1:4444`) |
+| `--degoog-url <url>` | Point `pi-web-access` at an existing self-hosted `degoog` server (auto-sets `allowHttpBaseUrls` & narrow `<ip>/32` `ssrf.allowRanges`) |
+| `--public-degoog` | Explicitly opt out of local `degoog` and configure public `https://degoog.org` |
+| `--dry-run` | Run tool detection and show planned actions without changing files or containers |
+| `--skip-packages` | Skip `pi install` for the 7 npm packages |
+| `--skip-skills` | Skip `npx skills add` for `impeccable` and `deep-research` |
+| `--skip-graphify` | Skip `graphifyy` Python CLI installation |
+| `--skip-web-config` | Skip `web-search.json` and `degoog` container setup |
+| `--keep-builtins` | Do not disable `-builtin:mcp` or `-builtin:llama.cpp` in `settings.json` |
+
+---
+
+## Graphify: Per-Repo Opt-In (Not Enabled Globally)
+
+> [!IMPORTANT]
+> **`graphify-pi` is intentionally per-repo opt-in — it is NOT active globally by default.**
+> Even after `pi-stack` installs `graphify-pi` and the `graphify` CLI, `graphify-pi` stays completely dormant (0 overhead) until a project actually has a `graphify-out/` folder.
+
+To enable Graphify in any codebase:
+1. Open `pi` inside that repository and run:
+   ```text
+   /graphify .
+   ```
+   *(Or run `graphify update .` directly in your terminal.)*
+2. **Verify it is active:** Pi's bottom status bar will display `graphify active · report available` (or `wiki + report available`) and `graphify-out/GRAPH_REPORT.md` will exist.
+3. **Recommended:** Add `graphify-out/` to your repo's `.gitignore`.
+4. **If `graphify: command not found` in a terminal:** `install.sh` automatically adds `~/.local/bin` to `~/.bashrc` / `~/.zshenv` when missing — open a new shell (or run `source ~/.bashrc` / `source ~/.zshenv`).
+
+---
+
+## Backups, Failed-Run Cleanup & Recovery
+
+`install.sh` is **transactional and safe to re-run** even if an earlier install failed mid-way:
+- **Immutable Baseline Backup:** Your true original pre-stack setup is saved once to `~/.pi/agent/backups/pi-stack-baseline-<timestamp>/` (tracked by `.pi-stack-baseline-backup`) and is **never overwritten** by retries.
+- **Automatic Failed-Run Archiving & Purge:** If a previous run failed, was interrupted, or left behind a legacy broken setup (e.g., packages installed but `degoog` broken or pointing to public `degoog.org`):
+  1. All leftover artifacts (`~/.pi/agent/degoog`, `compose ps`/`logs`, `web-search.json`, `settings.json`, extensions, agents, skills, `.pi-stack-state.json`) are archived into `~/.pi/agent/backups/pi-stack-run-<timestamp>/failed-run-artifacts/`.
+  2. All stale containers/volumes and broken `degoog` artifacts are completely purged.
+  3. `install.sh` performs a fresh setup (it **never** skips `degoog` just because npm packages were already installed).
+- **Clear Error Reporting:** If `degoog` container build/startup fails or `/readyz` times out, `install.sh` aborts early, prints `compose ps` + `compose logs --tail=35`, tells you the exact fix, marks `~/.pi/agent/.pi-stack-state.json` as `"failed"`, and exits non-zero.
+
+### Recovering from an Earlier Broken Install
+Just pull the latest `pi-stack` and re-run `./install.sh` — it automatically detects, archives, cleans up the old broken run, and sets up local `degoog` cleanly.
 
 ---
 
@@ -13,15 +104,15 @@ Everything uses **stock, updatable upstream packages and skills** — zero forke
 |---|---|---|
 | `pi-superpowers-plus` | Forward-only engineering workflow skills (12 skills), `plan_tracker`, and `subagent` tool | Stock upstream (`pi update --all`); its built-in `workflow-monitor.ts` is filtered out in favor of our local `workflow-gate.ts` |
 | `context-mode` | Sandboxed execution & FTS5 search (`ctx_execute`, `ctx_index`, `ctx_search`) to keep large logs/files/web pages out of chat | Excludes unused `ctx-upgrade` skill |
-| `graphify-pi` | Codebase knowledge graph integration (always-on guidance when `graphify-out/` exists, `/graphify`) | Ordered *after* `context-mode` & `ponytail` so prompt sections never clobber |
+| `graphify-pi` | Per-repo codebase knowledge graph integration (active when `graphify-out/` exists, `/graphify .`) | Ordered *after* `context-mode` & `ponytail` so prompt sections never clobber |
 | `@dietrichgebert/ponytail` | `/ponytail-review` (diff quality/bug/bloat review) & `/ponytail-audit` (whole-repo audit) | Set to `defaultMode: "off"` (saves ~900 tokens/turn & avoids TDD/UI conflicts); core anti-overengineering rules distilled into `APPEND_SYSTEM.md` |
 | `pi-chrome-dev-tools` | 19 Playwright/Chrome browser automation & visual debugging tools | **Lazy-loaded** by `lazy-browser-tools.ts` (~3,500 tokens → ~60 tokens idle; loads on demand!) |
 | `@insaidermobile-ux/pi-security-review` | Multi-agent adversarial security audit (`/security-review`, `/security-review full`) with affirmer + challenger verification & findings store | Command-only (0 idle prompt tokens) |
-| `pi-web-access` | Unified `web_search` (routed to **degoog**), `fetch_content` (URL/PDF/GitHub/video), `get_search_content`, and `source_check` | Self-hosted or public `degoog` search + local chunked search |
+| `pi-web-access` | Unified `web_search` (routed to **degoog**), `fetch_content` (URL/PDF/GitHub/video), `get_search_content`, and `source_check` | Self-hosted local `degoog` by default + local chunked search |
 
 ### Self-Hosted Search Bundle (`degoog/`) & Local Components
-- **`degoog/`** — Complete Docker/Podman Compose bundle (**degoog** + **Postgres 17** + **FlareSolverr** + **Browserless Chromium** + custom **Camoufox** anti-detect Firefox sidecar) for private, zero-API-key web search on localhost or a LAN/Unraid server. See [degoog/README.md](degoog/README.md) for server details.
-- **`impeccable`** (`~/.agents/skills/`) — Award-winning frontend/UI design craft skill, activated *only* on UI/frontend tasks (zero overhead on backend/CLI work).
+- **`degoog/`** — Complete Docker/Podman Compose bundle (**degoog** + **Postgres 17** + **FlareSolverr** + **Browserless Chromium** + custom **Camoufox** anti-detect Firefox sidecar) with automatic rootless Podman UID mapping (`PUID=0`/`PGID=0`) and SELinux `:Z` volume relabeling. See [degoog/README.md](degoog/README.md).
+- **`impeccable`** (`~/.agents/skills/`) — Frontend/UI design craft skill, activated *only* on UI/frontend tasks (zero overhead on backend/CLI work).
 - **`deep-research` + `research-bridge`** — Citation-tracked multi-source research pipeline wired to Pi's native web tools, automatically generating **both** a human-readable `REPORT.md` and a compact (≤ 2,500-token) machine-dense **`AGENT_REFERENCE.md`** for AI agents. (`research-bridge` uses `disable-model-invocation: true` → 0 idle catalog tokens.)
 - **`extensions/lazy-browser-tools.ts`** — Defers all 19 `chrome_*` tools at startup behind one `browser_tools` toggle tool and `/browser-tools [on|off|status]`.
 - **`extensions/workflow-gate.ts`** — Red-team-hardened replacement for `pi-superpowers-plus`'s `workflow-monitor.ts`: live footer phase strip (`✓brainstorm → ✓plan → ✓execute → ✓verify → ✓review → ✓finish`), exit-code-verified test detection across JS/TS/Python/Go/Rust/shell runners, conjunctive `red-team`/`code-reviewer` verdict gating, automatic invalidation on post-review edits, zero accidental resets, and zero system-prompt tokens.
@@ -30,78 +121,28 @@ Everything uses **stock, updatable upstream packages and skills** — zero forke
 
 ---
 
-## Prerequisites
-
-- **Pi** (`pi >= 1.6.0`) already installed and authenticated (`pi auth`) with your preferred provider/model
-- **Node.js `>= 24.15.0`** (required by `context-mode`) and `npm`/`npx`
-- **Python 3.9+** (`uv` or `pipx` recommended — `install.sh` automatically installs `graphifyy` for you)
-- **Docker Compose or Podman Compose** (required only if self-hosting the bundled `degoog` stack or running `test-in-container.sh`; otherwise public `https://degoog.org` works with zero containers)
-
----
-
-## Installation (Automatic, Safe & Reversible)
-
-1. Preview what will happen without touching anything:
-   ```bash
-   ./install.sh --dry-run
-   ```
-2. Choose how you want to run `install.sh`:
-   - **Interactive (recommended):** prompts whether to use an existing self-hosted degoog URL, deploy the bundled local Docker/Podman `degoog` stack (`127.0.0.1:4444`), or use public `https://degoog.org`:
-     ```bash
-     ./install.sh
-     ```
-   - **One-command with self-hosted local `degoog` containers (`http://127.0.0.1:4444`):**
-     ```bash
-     ./install.sh --yes --auto-degoog
-     ```
-   - **Pointing at your own LAN / NAS / Unraid `degoog` server:**
-     ```bash
-     ./install.sh --yes --degoog-url http://<server-ip>:4444
-     ```
-   - **Zero-container setup using public `https://degoog.org`:**
-     ```bash
-     ./install.sh --yes
-     ```
-
-**What `install.sh` automates and guarantees:**
-- **Automatically installs** all 7 stock Pi packages (`pi-web-access`, `pi-chrome-dev-tools`, `context-mode`, `@dietrichgebert/ponytail`, `graphify-pi`, `pi-superpowers-plus`, `@insaidermobile-ux/pi-security-review`), `impeccable` + `deep-research` universal skills, and the `graphifyy` Python CLI (via `uv` / `pipx` / `pip`).
-- **Automatically configures `pi-web-access` + `degoog` (`web-search.json`):** sets `degoog` as the primary search provider with `searchRouting.fallbackOn`. For local (`127.0.0.1`) or plain-HTTP LAN URLs (`http://<ip>:4444`), it automatically sets `allowHttpBaseUrls: true`, narrows `ssrf.allowRanges` to `<ip>/32`, and pins fast non-CAPTCHA `degoogEngines` when `/api/engines` is reachable.
-- **Optionally deploys `degoog` via Docker/Podman Compose:** with `--auto-degoog` (or typing `local` at the prompt), copies `degoog/` to `~/.pi/agent/degoog`, generates randomized `.env` credentials, builds `camoufox`, brings up the 5-container stack on `127.0.0.1:4444`, and waits for `/readyz`.
-- **Never touches** your `auth.json`, `models.json`, `sessions/`, or existing model/provider choices.
-- **Backs up everything it modifies** (`settings.json`, `web-search.json`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `AGENTS.md`, `agents/`, `extensions/`, `skills/`, `degoog/`, and `ponytail/config.json`) into `~/.pi/agent/backups/pi-stack-preinstall-<timestamp>/`.
-- **Smart-merges `settings.json`**: keeps your `defaultProvider`, `defaultModel`, `enabledModels`, `theme`, and any extra Pi packages you already installed.
-- **Respects your MCP setup**: if you already have `~/.pi/agent/mcp.json`, it leaves `builtin:mcp` enabled automatically (or pass `--keep-builtins` to keep both `builtin:mcp` and `builtin:llama.cpp`).
-
----
-
 ## Self-Hosting `degoog` on a Dedicated Server (Unraid / NAS / Homelab)
 
-If you want one always-on `degoog` instance shared across your machines (for example on an Unraid server under `/mnt/user/DockerCompose/degoog`):
+If you prefer one always-on `degoog` instance shared across multiple machines (for example on Unraid under `/mnt/user/DockerCompose/degoog`):
 
-1. Copy the included [`degoog/`](degoog/) directory to your server.
-2. Create `.env` from [`.env.example`](degoog/.env.example), create `data/`, and set `DEGOOG_HOST_BIND=0.0.0.0` + strong passwords:
+1. Copy [`degoog/`](degoog/) to your server.
+2. Create `.env` from [`.env.example`](degoog/.env.example), create `data/`, set `DEGOOG_HOST_BIND=0.0.0.0` + strong passwords, and start:
    ```bash
    cd degoog
    cp .env.example .env
    mkdir -p data
-   # Edit .env:
-   #   DEGOOG_HOST_BIND=0.0.0.0
-   #   POSTGRES_PASSWORD=<strong-password>
-   #   DEGOOG_SETTINGS_PASSWORDS=<at-least-16-chars>
    docker compose up -d --build
    ```
-3. Verify `/readyz` responds (`curl -fsS http://<server-ip>:4444/readyz`), then run on each client machine:
+3. Verify `curl -fsS http://<server-ip>:4444/readyz`, then point any workstation at it:
    ```bash
    ./install.sh --yes --degoog-url http://<server-ip>:4444
    ```
 
-See [degoog/README.md](degoog/README.md) for the full service breakdown and update commands.
+See [degoog/README.md](degoog/README.md) for platform & troubleshooting notes (SELinux `:Z`, rootless Podman, port `4444` conflicts).
 
 ---
 
 ## How to Use This Stack
-
-Most capabilities activate **automatically on demand** based on what you ask Pi to do — you don't need to micromanage skills or tools.
 
 ### 1. Day-to-Day Feature & Bug Engineering
 Just describe what you want to build or fix inside a git repo:
@@ -114,25 +155,18 @@ Just describe what you want to build or fix inside a git repo:
 When you ask Pi to design, build, or debug a web UI:
 - Pi loads `impeccable` automatically (`shape`/`context` during planning → `craft-floor.md` right before UI edits → `audit`/`polish` during review).
 - When it needs to inspect rendered layout, click elements, capture console errors, or take screenshots, Pi autonomously calls `browser_tools({ enabled: true })` to load all 19 `chrome_*` tools — and unloads them with `browser_tools({ enabled: false })` when finished.
-- You can also toggle them manually anytime with `/browser-tools on`, `/browser-tools off`, or `/browser-tools status`.
+- Toggle manually anytime with `/browser-tools on`, `/browser-tools off`, or `/browser-tools status`.
 
 ### 3. Red-Team, Code Review & Security Milestones
-You have three complementary layers:
-1. **Autonomous Milestone Gate:** Before merging or finishing major tasks, Pi dispatches the isolated **`red-team`** subagent (plus `spec-reviewer` on multi-task plans) to hunt exploitable security flaws, logic bugs, race conditions, data-loss paths, and weak tests — requiring concrete repro scenarios and blocking merge on `CRITICAL`/`HIGH` findings.
-2. **Diff / Repo Quality & Bloat Audit:** Run `/ponytail-review` (uncommitted/branch diff) or `/ponytail-audit` (whole repo) for plain-English bug, risk, scale, and dead-code reports.
-3. **Deep Adversarial Security Hunt:** Run `/security-review` (branch diff) or `/security-review full` (whole project) to launch read-only Hunter → Affirmer → Challenger agents with a persistent deduplicated findings store.
+1. **Autonomous Milestone Gate:** Before merging or finishing major tasks, Pi dispatches the isolated **`red-team`** subagent (plus `spec-reviewer` on multi-task plans) to hunt exploitable security flaws, logic bugs, race conditions, data-loss paths, and weak tests — blocking merge on `CRITICAL`/`HIGH` findings.
+2. **Diff / Repo Quality & Bloat Audit:** Run `/ponytail-review` (diff) or `/ponytail-audit` (whole repo).
+3. **Deep Adversarial Security Hunt:** Run `/security-review` (diff) or `/security-review full` (whole project).
 
 ### 4. Deep Research (Automatic Human + Bot Reference Docs)
 Ask Pi:
-> *"Do a deep research on \<topic\> and build reference docs."* (or force it with `/skill:deep-research`)
+> *"Do a deep research on \<topic\> and build reference docs."* (or `/skill:deep-research`)
 
-Pi will:
-1. Read `deep-research` + `research-bridge`.
-2. Fan out parallel `researcher` subagents using `web_search` (`degoog`) + `fetch_content` + `get_search_content` / `ctx_index` so raw web pages stay out of main chat context.
-3. Save and validate a thorough human report (`REPORT.md` + `sources.jsonl` / `evidence.jsonl` / `claims.jsonl`).
-4. **Automatically generate `AGENT_REFERENCE.md`** right beside it — a dense, ≤ 2,500-token, frontmatter-pinned cheat sheet (exact syntax/API tables, `DO / DO NOT` invariants, pitfalls/fixes, canonical URLs) ready to hand directly to any coding agent later.
-
-Outputs go to `docs/research/YYYY-MM-DD-<slug>/` (inside a project repo) or `~/Documents/research/YYYY-MM-DD-<slug>/` (standalone).
+Pi saves a citation-verified human report (`REPORT.md` + `sources.jsonl` / `evidence.jsonl` / `claims.jsonl`) **and** automatically distills a ≤ 2,500-token **`AGENT_REFERENCE.md`** right beside it in `docs/research/YYYY-MM-DD-<slug>/` (in a repo) or `~/Documents/research/YYYY-MM-DD-<slug>/` (standalone).
 
 ---
 
@@ -140,60 +174,60 @@ Outputs go to `docs/research/YYYY-MM-DD-<slug>/` (inside a project repo) or `~/D
 
 | Command / Role | Purpose |
 |---|---|
+| `/graphify [. \| update . \| query ...]` | Initialize, refresh, or query a repo's local knowledge graph |
 | `/browser-tools [on\|off\|status]` | Manually toggle the 19 Chrome DevTools browser tools |
 | `/security-review [full\|cancel]` | Multi-agent adversarial security audit (diff or whole repo) |
-| `/ponytail-review` | Diff review: bugs, security, scale, missing tests, bloat |
-| `/ponytail-audit` | Whole-repo quality & bloat audit |
-| `/ponytail [lite\|full\|ultra\|off]` | Temporarily enable Ponytail's minimal-diff mode for a quick session |
-| `/graphify [. \| update . \| query ...]` | Build, refresh, or query a repo's knowledge graph |
+| `/ponytail-review` / `/ponytail-audit` | Diff or whole-repo quality, bug, and bloat audit |
+| `/ponytail [lite\|full\|ultra\|off]` | Temporarily enable Ponytail's minimal-diff mode |
 | `/skill:impeccable` | Force-load the UI/UX design craft skill |
 | `/skill:deep-research` | Force-load the dual Human + Bot deep research workflow |
-| `/skill:ctx-stats` / `/skill:ctx-doctor` | Check how much context `context-mode` saved or diagnose issues |
-| `/workflow-status` / `/workflow-next` / `/workflow-reset` | Inspect, manually advance, or reset the `workflow-gate` phase tracker |
+| `/skill:ctx-stats` / `/skill:ctx-doctor` | Check `context-mode` token savings or diagnose issues |
+| `/workflow-status` / `/workflow-next` / `/workflow-reset` | Inspect, advance, or reset the `workflow-gate` phase tracker |
 
-**Subagent roster** (dispatched via `subagent` tool, all inheriting your `defaultModel`):
-- `implementer` — Isolated TDD task implementation + atomic commit
-- `spec-reviewer` — Read-only check that diff matches task spec (no missing reqs, no scope creep)
-- `code-reviewer` — Read-only production-readiness review (error handling, integrity, test quality)
-- `red-team` — Read-only adversarial bug + security milestone auditor (`PASS`/`BLOCK`)
-- `researcher` — Isolated `pi-web-access` (`degoog`) search/fetch + evidence extraction + `AGENT_REFERENCE.md` distiller
-- `worker` — General-purpose isolated chore worker
+**Subagent roster** (all inherit your `defaultModel`):
+`implementer`, `spec-reviewer`, `code-reviewer`, `red-team`, `researcher`, `worker`.
 
 ---
 
 ## Keeping Everything Updated
 
-Because everything is installed from stock upstream sources:
 ```bash
 pi update --all          # Updates Pi itself, all 7 Pi packages, and model catalogs
 npx skills update -g     # Updates impeccable and deep-research skills
+uv tool upgrade graphifyy # Updates graphify CLI (if installed via uv)
+# If self-hosting degoog locally:
+cd ~/.pi/agent/degoog && docker compose pull && docker compose up -d --build
+# (Or with Podman: podman-compose pull && podman-compose up -d --build)
 ```
 
 ---
 
-## Testing Safely in an Isolated Container
+## Testing Safely in Isolation (Container & Real KVM VM)
 
-Before sharing or running on a live machine, you can test the entire real install (`pi install`, `npx skills add`, `uv tool install graphifyy`, `settings.json` smart-merge, `web-search.json` SSRF/degoog wiring, `graphify update .`, and `restore.sh --full`) inside a disposable Podman/Docker container with this folder mounted **read-only** (`:ro`):
-
-```bash
-./test-in-container.sh
-```
+- **Fast container E2E suite** (Podman/Docker, mounts repo `:ro`, tests failure paths, failed-run archiving/cleanup, baseline preservation, packages, skills, `graphify`, and `restore.sh --full`):
+  ```bash
+  ./test-in-container.sh
+  ```
+- **Full KVM Linux VM E2E suite** (boots a disposable Fedora Cloud KVM VM via QEMU + cloud-init ISO with real `systemd`, SELinux Enforcing, and rootless Podman — testing live 5-container `degoog` build + `/readyz` + `/api/search` + `pi-web-access`, `graphify`, re-run idempotency, and `restore.sh --full`):
+  ```bash
+  ./test-in-vm.sh
+  ```
 
 ---
 
 ## Restoring Your Previous Setup (Rollback)
 
-To restore your exact pre-install configuration from the latest backup:
+To restore your original **baseline** pre-stack configuration:
 ```bash
 ./restore.sh
 ```
 
-To **also** uninstall any Pi npm packages, universal skills, `graphifyy` CLI, and local `degoog` containers (`~/.pi/agent/degoog`) that `install.sh` newly added (leaving anything you already had untouched):
+To restore from the most recent run snapshot instead of the original baseline:
 ```bash
-./restore.sh --full
+./restore.sh --latest
 ```
 
-You can also pass a specific backup folder path:
+To **also** uninstall newly added Pi packages, universal skills, `graphifyy`, `podman-compose` (if installed by `install.sh`), shell PATH block, and stop/remove local `degoog` containers & volumes (`~/.pi/agent/degoog`):
 ```bash
-./restore.sh ~/.pi/agent/backups/pi-stack-preinstall-<timestamp>
+./restore.sh --full
 ```

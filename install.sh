@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Pi Optimized Stack Installer
-# - Automatically installs Pi packages (including pi-web-access + degoog), universal skills, and graphify CLI
-# - Supports self-hosted degoog (bundled Docker/Podman Compose stack, existing LAN/remote URL, or public degoog.org)
-# - Backs up your existing Pi / Ponytail / web-search setup before touching anything
-# - Preserves your existing model, provider, auth, sessions, and custom packages
+# Pi Optimized Stack Installer (Local-First by Default)
+# - Platform-agnostic (Linux, immutable Linux/Bazzite, macOS, WSL2)
+# - Upfront external tool detection & guided interactive wizard
+# - Local self-hosted degoog (127.0.0.1:4444) is the default everywhere — never silently falls back to public degoog.org
+# - Baseline-preserving backups + automatic archiving & cleanup of any prior failed-run artifacts
 # - 100% reversible at any time via ./restore.sh (or ./restore.sh --full)
 set -euo pipefail
 
@@ -13,6 +13,10 @@ PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 XDG_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
 PONYTAIL_CFG="$XDG_CFG/ponytail/config.json"
 AGENTS_SKILLS_DIR="$HOME/.agents/skills"
+BACKUPS_ROOT="$PI_AGENT_DIR/backups"
+BASELINE_PTR="$BACKUPS_ROOT/.pi-stack-baseline-backup"
+LATEST_PTR="$BACKUPS_ROOT/.pi-stack-latest-backup"
+STATE_FILE="$PI_AGENT_DIR/.pi-stack-state.json"
 
 # Resolve pi-web-access's exact web-search.json location (matches utils.ts getWebSearchConfigDir)
 resolve_web_search_cfg() {
@@ -35,13 +39,25 @@ resolve_web_search_cfg() {
   fi
 }
 
+detect_shell_rc() {
+  local sh_name
+  sh_name="$(basename "${SHELL:-bash}")"
+  if [ "$sh_name" = "zsh" ]; then
+    echo "$HOME/.zshenv"
+  elif [ -f "$HOME/.bash_profile" ] && [ "$(uname -s)" = "Darwin" ]; then
+    echo "$HOME/.bash_profile"
+  else
+    echo "$HOME/.bashrc"
+  fi
+}
+
 DRY_RUN=0
 ASSUME_YES=0
 SKIP_PACKAGES=0
 SKIP_SKILLS=0
 SKIP_GRAPHIFY=0
 SKIP_WEB_CONFIG=0
-AUTO_DEGOOG=0
+DEGOOG_MODE=""         # local | url | public
 DEGOOG_URL_ARG=""
 DISABLE_UNUSED_BUILTINS=1
 
@@ -49,16 +65,23 @@ usage() {
   cat <<'EOF'
 Usage: ./install.sh [options]
 
+Philosophy: Local-First by Default
+  Self-hosted local degoog (http://127.0.0.1:4444) is the default in both
+  interactive mode and --yes mode. Public https://degoog.org is NEVER used
+  unless explicitly requested via --public-degoog or interactive choice [3].
+
 Options:
-  -y, --yes               Non-interactive mode (accept defaults automatically)
-  --dry-run               Show what would be backed up and installed without making changes
+  -y, --yes               Non-interactive mode (uses Local-First defaults; fails loudly
+                          if Docker/Podman + Compose is missing unless --degoog-url or
+                          --public-degoog is passed)
+  --dry-run               Detect tools, check prior state, and show what would happen
+  --auto-degoog           Use local self-hosted degoog on http://127.0.0.1:4444 (default)
   --degoog-url <url>      Point pi-web-access at an existing self-hosted degoog URL
                           (e.g. http://192.168.1.50:4444 or https://degoog.example.com)
-  --auto-degoog           Deploy the bundled self-hosted degoog Docker/Podman Compose stack
-                          locally on http://127.0.0.1:4444 (if not already running)
+  --public-degoog         Explicitly opt out of local degoog and use https://degoog.org
   --skip-packages         Skip `pi install` for npm packages
   --skip-skills           Skip `npx skills add` for impeccable and deep-research
-  --skip-graphify         Skip automatic `graphifyy` Python CLI installation
+  --skip-graphify         Skip `graphifyy` Python CLI installation
   --skip-web-config       Do not write/update web-search.json or start local degoog
   --keep-builtins         Do not add -builtin:mcp / -builtin:llama.cpp to settings.json
   -h, --help              Show this help message
@@ -69,11 +92,21 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) ASSUME_YES=1 ;;
     --dry-run) DRY_RUN=1 ;;
+    --auto-degoog)
+      DEGOOG_MODE="local"
+      ;;
     --degoog-url)
       shift
+      DEGOOG_MODE="url"
       DEGOOG_URL_ARG="${1:-}"
+      if [ -z "$DEGOOG_URL_ARG" ]; then
+        echo "[ERR] --degoog-url requires a URL argument." >&2
+        exit 1
+      fi
       ;;
-    --auto-degoog) AUTO_DEGOOG=1 ;;
+    --public-degoog)
+      DEGOOG_MODE="public"
+      ;;
     --skip-packages) SKIP_PACKAGES=1 ;;
     --skip-skills) SKIP_SKILLS=1 ;;
     --skip-graphify) SKIP_GRAPHIFY=1 ;;
@@ -90,82 +123,562 @@ warn()  { printf '\033[1;33m[!]\033[0m %s\n' "$*"; }
 ok()    { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
 err()   { printf '\033[1;31m[ERR]\033[0m %s\n' "$*" >&2; }
 
-probe_degoog() {
-  local url="${1%/}"
-  command -v curl >/dev/null 2>&1 || return 1
-  curl -fsS --max-time 4 "${url}/readyz" >/dev/null 2>&1 && return 0
-  curl -fsS --max-time 4 "${url}/api/engines" 2>/dev/null \
-    | node -e 'try { const d = JSON.parse(require("fs").readFileSync(0,"utf8")); process.exit(Array.isArray(d.engines) ? 0 : 1); } catch { process.exit(1); }'
+CURRENT_STEP="preflight"
+LAST_ERROR_HINT=""
+RUN_BACKUP_DIR=""
+
+write_state_json() {
+  local status="$1"
+  local failed_step="${2:-}"
+  local last_err="${3:-}"
+  mkdir -p "$PI_AGENT_DIR"
+  node -e '
+    const fs = require("fs");
+    const [p, status, failedStep, lastErr, degoogMode, baselineDir] = process.argv.slice(1);
+    let prev = {};
+    try { prev = JSON.parse(fs.readFileSync(p, "utf8")); } catch {}
+    const next = {
+      ...prev,
+      status,
+      failedStep: failedStep || null,
+      lastError: lastErr || null,
+      degoogMode: degoogMode || prev.degoogMode || null,
+      baselineBackup: baselineDir || prev.baselineBackup || null,
+      updatedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(p, JSON.stringify(next, null, 2) + "\n");
+  ' "$STATE_FILE" "$status" "$failed_step" "$last_err" "${DEGOOG_MODE:-}" "$(cat "$BASELINE_PTR" 2>/dev/null || true)" 2>/dev/null || true
 }
 
-detect_compose_bin() {
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    echo "docker"
-  elif command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
-    echo "podman"
+INSTALL_COMPLETE=0
+on_exit() {
+  local exit_code=$?
+  trap - EXIT
+  if [ "$exit_code" -eq 0 ] || [ "$INSTALL_COMPLETE" -eq 1 ]; then
+    return 0
+  fi
+  set +e
+  echo "" >&2
+  err "Installation FAILED at step: $CURRENT_STEP (exit $exit_code)"
+  if [ -n "$LAST_ERROR_HINT" ]; then
+    printf '\n\033[1;33mSuggested fix:\033[0m\n%s\n' "$LAST_ERROR_HINT" >&2
+  fi
+  if [ -n "$RUN_BACKUP_DIR" ]; then
+    write_state_json "failed" "$CURRENT_STEP" "${LAST_ERROR_HINT:-Failed at step $CURRENT_STEP (exit $exit_code)}"
+  fi
+  echo "" >&2
+  if [ -f "$BASELINE_PTR" ]; then
+    echo "Your original pre-stack baseline backup is safely preserved at:" >&2
+    echo "  $(cat "$BASELINE_PTR")" >&2
+  fi
+  if [ -n "$RUN_BACKUP_DIR" ]; then
+    echo "Re-run ./install.sh after fixing the issue (failed artifacts will be archived & cleaned automatically)," >&2
+    echo "or roll back completely with: $SCRIPT_DIR/restore.sh --full" >&2
   fi
 }
+trap on_exit EXIT
 
 # ---------------------------------------------------------------------------
-# 1. Preflight checks
+# Node-based portable helpers (no curl or GNU-only tools required)
 # ---------------------------------------------------------------------------
-info "Running preflight checks..."
-for bin in pi node npm; do
-  if ! command -v "$bin" >/dev/null 2>&1; then
-    err "Required binary '$bin' not found in PATH."
-    exit 1
+probe_degoog() {
+  local url="${1%/}"
+  node -e '
+    (async () => {
+      const base = process.argv[1];
+      const fetchWithTimeout = (u) => fetch(u, { signal: AbortSignal.timeout(4000) });
+      try {
+        const r = await fetchWithTimeout(`${base}/readyz`);
+        if (r.ok) process.exit(0);
+      } catch {}
+      try {
+        const r2 = await fetchWithTimeout(`${base}/api/engines`);
+        if (!r2.ok) process.exit(1);
+        const d = await r2.json();
+        process.exit(Array.isArray(d?.engines) ? 0 : 1);
+      } catch {
+        process.exit(1);
+      }
+    })();
+  ' "$url"
+}
+
+validate_http_url() {
+  node -e '
+    try {
+      const u = new URL(process.argv[1]);
+      if (u.protocol !== "http:" && u.protocol !== "https:") process.exit(1);
+      if (!u.hostname) process.exit(1);
+      process.exit(0);
+    } catch { process.exit(1); }
+  ' "$1"
+}
+
+check_port_free() {
+  local port="$1"
+  node -e '
+    const net = require("net");
+    const srv = net.createServer();
+    srv.once("error", () => process.exit(1));
+    srv.once("listening", () => srv.close(() => process.exit(0)));
+    srv.listen(Number(process.argv[1]), "127.0.0.1");
+  ' "$port"
+}
+
+print_runtime_install_help() {
+  cat <<'EOF' >&2
+Local self-hosted degoog requires Docker (with `docker compose`) OR Podman (with `podman-compose` / `podman compose`).
+
+Install one of them for your OS, then re-run ./install.sh:
+  - Fedora / Bazzite / RHEL:
+      Podman is usually pre-installed; add compose via: uv tool install podman-compose  (or: pipx install podman-compose)
+  - Arch Linux:
+      sudo pacman -S podman podman-compose   (or: sudo pacman -S docker docker-compose && sudo systemctl enable --now docker)
+  - Ubuntu / Debian:
+      https://docs.docker.com/engine/install/   (or: sudo apt install podman podman-compose)
+  - macOS:
+      brew install --cask docker   (or: brew install podman podman-compose && podman machine init && podman machine start)
+
+Or, if you intentionally want a remote server or public degoog instead:
+  ./install.sh --degoog-url http://<server-ip>:4444
+  ./install.sh --public-degoog
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# 1. Upfront External Tool & Environment Detection
+# ---------------------------------------------------------------------------
+CURRENT_STEP="tool-detection"
+WEB_SEARCH_CFG="$(resolve_web_search_cfg)"
+SHELL_RC="$(detect_shell_rc)"
+
+HAS_PI=0; PI_VER="missing"
+HAS_NODE=0; NODE_VER="missing"; NODE_OK=0
+HAS_NPM=0
+HAS_GIT=0; GIT_VER="missing"
+HAS_PY=0; PY_VER="missing"
+HAS_UV=0; HAS_PIPX=0; HAS_PIP=0
+HAS_GRAPHIFY=0; GRAPHIFY_VER="missing"
+HAS_CHROME=0; CHROME_BIN=""
+
+command -v pi >/dev/null 2>&1 && { HAS_PI=1; PI_VER="$(pi --version 2>/dev/null || echo 'installed')"; }
+if command -v node >/dev/null 2>&1; then
+  HAS_NODE=1
+  NODE_VER="$(node -v | sed 's/^v//')"
+  NODE_MAJOR="$(echo "$NODE_VER" | cut -d. -f1)"
+  NODE_MINOR="$(echo "$NODE_VER" | cut -d. -f2)"
+  if [ "$NODE_MAJOR" -gt 24 ] || { [ "$NODE_MAJOR" -eq 24 ] && [ "$NODE_MINOR" -ge 15 ]; }; then
+    NODE_OK=1
+  fi
+fi
+command -v npm >/dev/null 2>&1 && command -v npx >/dev/null 2>&1 && HAS_NPM=1
+command -v git >/dev/null 2>&1 && { HAS_GIT=1; GIT_VER="$(git --version 2>/dev/null | awk '{print $3}')"; }
+if command -v python3 >/dev/null 2>&1; then
+  HAS_PY=1
+  PY_VER="$(python3 --version 2>/dev/null | awk '{print $2}')"
+  python3 -m pip --version >/dev/null 2>&1 && HAS_PIP=1 || true
+fi
+command -v uv >/dev/null 2>&1 && HAS_UV=1
+command -v pipx >/dev/null 2>&1 && HAS_PIPX=1
+
+# Also check ~/.local/bin in case PATH hasn't been refreshed yet
+if command -v graphify >/dev/null 2>&1; then
+  HAS_GRAPHIFY=1
+  GRAPHIFY_VER="$(graphify --version 2>/dev/null || echo 'installed')"
+elif [ -x "$HOME/.local/bin/graphify" ]; then
+  HAS_GRAPHIFY=1
+  GRAPHIFY_VER="$("$HOME/.local/bin/graphify" --version 2>/dev/null || echo 'installed (in ~/.local/bin)')"
+fi
+
+for cb in google-chrome google-chrome-stable chromium chromium-browser brave brave-browser; do
+  if command -v "$cb" >/dev/null 2>&1; then
+    HAS_CHROME=1
+    CHROME_BIN="$cb"
+    break
   fi
 done
 
-NODE_VER="$(node -v | sed 's/^v//')"
-NODE_MAJOR="$(echo "$NODE_VER" | cut -d. -f1)"
-NODE_MINOR="$(echo "$NODE_VER" | cut -d. -f2)"
-if [ "$NODE_MAJOR" -lt 24 ] || { [ "$NODE_MAJOR" -eq 24 ] && [ "$NODE_MINOR" -lt 15 ]; }; then
-  warn "Node.js v$NODE_VER detected. context-mode requires Node >= 24.15.0 (upgrade Node if context-mode warns)."
-else
-  ok "Node.js v$NODE_VER"
-fi
-ok "pi $(pi --version 2>/dev/null || echo '(installed)')"
+# Detect Docker vs Podman accurately (handling podman-docker shims!)
+CONTAINER_RUNTIME="none"   # docker | podman | none
+RUNTIME_READY=0
+RUNTIME_ERR=""
+COMPOSE_CMD=()             # e.g. ("docker" "compose") or ("podman-compose")
+COMPOSE_DESC="missing"
+CAN_AUTO_PODMAN_COMPOSE=0
 
-WEB_SEARCH_CFG="$(resolve_web_search_cfg)"
+detect_container_stack() {
+  CONTAINER_RUNTIME="none"
+  RUNTIME_READY=0
+  RUNTIME_ERR=""
+  COMPOSE_CMD=()
+  COMPOSE_DESC="missing"
+  CAN_AUTO_PODMAN_COMPOSE=0
+
+  local has_docker_bin=0 has_podman_bin=0 docker_info_out="" podman_info_out=""
+  command -v docker >/dev/null 2>&1 && has_docker_bin=1
+  command -v podman >/dev/null 2>&1 && has_podman_bin=1
+
+  if [ "$has_docker_bin" -eq 1 ]; then
+    docker_info_out="$(docker info 2>&1 || true)"
+    if echo "$docker_info_out" | grep -qi "podman"; then
+      has_podman_bin=1
+      has_docker_bin=0
+    fi
+  fi
+
+  if [ "$has_docker_bin" -eq 1 ]; then
+    CONTAINER_RUNTIME="docker"
+    if docker info >/dev/null 2>&1; then
+      RUNTIME_READY=1
+    else
+      RUNTIME_ERR="$(echo "$docker_info_out" | head -n 2 | tr '\n' ' ')"
+    fi
+    if docker compose version >/dev/null 2>&1; then
+      COMPOSE_CMD=("docker" "compose")
+      COMPOSE_DESC="docker compose"
+    elif command -v docker-compose >/dev/null 2>&1; then
+      COMPOSE_CMD=("docker-compose")
+      COMPOSE_DESC="docker-compose"
+    fi
+  elif [ "$has_podman_bin" -eq 1 ]; then
+    CONTAINER_RUNTIME="podman"
+    podman_info_out="$(podman info 2>&1 || true)"
+    if podman info >/dev/null 2>&1; then
+      RUNTIME_READY=1
+    else
+      RUNTIME_ERR="$(echo "$podman_info_out" | head -n 2 | tr '\n' ' ')"
+    fi
+    if command -v podman-compose >/dev/null 2>&1 || [ -x "$HOME/.local/bin/podman-compose" ]; then
+      if command -v podman-compose >/dev/null 2>&1; then
+        COMPOSE_CMD=("podman-compose")
+      else
+        COMPOSE_CMD=("$HOME/.local/bin/podman-compose")
+      fi
+      COMPOSE_DESC="podman-compose"
+    elif podman compose version >/dev/null 2>&1 && ! podman compose version 2>&1 | grep -qiE "Cannot find|not installed|missing"; then
+      COMPOSE_CMD=("podman" "compose")
+      COMPOSE_DESC="podman compose"
+    else
+      if [ "$HAS_UV" -eq 1 ] || [ "$HAS_PIPX" -eq 1 ] || [ "$HAS_PIP" -eq 1 ]; then
+        CAN_AUTO_PODMAN_COMPOSE=1
+      fi
+    fi
+  fi
+}
+detect_container_stack
+
+SELINUX_MODE="off"
+if command -v getenforce >/dev/null 2>&1; then
+  SELINUX_MODE="$(getenforce 2>/dev/null || echo 'off')"
+fi
+
+# Inspect prior pi-stack state (including legacy failed/incomplete runs)
+PRIOR_STATUS="clean"
+PRIOR_REASON=""
+if [ -f "$STATE_FILE" ]; then
+  PRIOR_STATUS="$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).status||"unknown")}catch{console.log("unknown")}' "$STATE_FILE")"
+  if [ "$PRIOR_STATUS" != "installed" ]; then
+    PRIOR_REASON="Previous install did not finish cleanly (status: $PRIOR_STATUS)"
+  fi
+elif [ -f "$LATEST_PTR" ] || [ -f "$PI_AGENT_DIR/APPEND_SYSTEM.md" ] || [ -d "$PI_AGENT_DIR/degoog" ]; then
+  # Legacy run before .pi-stack-state.json existed
+  if [ -d "$PI_AGENT_DIR/degoog" ]; then
+    if ! probe_degoog "http://127.0.0.1:4444" 2>/dev/null; then
+      PRIOR_STATUS="legacy-broken"
+      PRIOR_REASON="Legacy ~/.pi/agent/degoog directory exists but degoog is not responding on 127.0.0.1:4444"
+    else
+      PRIOR_STATUS="legacy-installed"
+    fi
+  elif [ -f "$WEB_SEARCH_CFG" ]; then
+    WS_BASE="$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).degoogBaseUrl||"")}catch{}' "$WEB_SEARCH_CFG")"
+    if [ -z "$WS_BASE" ]; then
+      PRIOR_STATUS="legacy-broken"
+      PRIOR_REASON="Legacy install detected with web-search.json pointing to public degoog.org (no self-hosted degoog configured)"
+    else
+      PRIOR_STATUS="legacy-installed"
+    fi
+  else
+    PRIOR_STATUS="legacy-broken"
+    PRIOR_REASON="Partial legacy pi-stack files found without web-search.json"
+  fi
+fi
+
+# Print Tool Detection Dashboard
+echo ""
+echo "==========================================================================="
+echo " Pi Optimized Stack — Environment & Tool Check (Local-First)"
+echo "==========================================================================="
+printf "  %-22s %s\n" "pi CLI:"          "$([ "$HAS_PI" -eq 1 ] && echo "OK ($PI_VER)" || echo "MISSING (required)")"
+printf "  %-22s %s\n" "Node.js (>=24.15):" "$([ "$HAS_NODE" -eq 1 ] && echo "$([ "$NODE_OK" -eq 1 ] && echo "OK" || echo "WARN - older") ($NODE_VER)" || echo "MISSING (required)")"
+printf "  %-22s %s\n" "npm / npx:"       "$([ "$HAS_NPM" -eq 1 ] && echo "OK" || echo "MISSING (required)")"
+printf "  %-22s %s\n" "git:"             "$([ "$HAS_GIT" -eq 1 ] && echo "OK ($GIT_VER)" || echo "MISSING (required)")"
+printf "  %-22s %s\n" "python3:"         "$([ "$HAS_PY" -eq 1 ] && echo "OK ($PY_VER)" || echo "missing (optional; needed for graphify/scripts)")"
+printf "  %-22s %s\n" "uv / pipx / pip:" "$([ "$HAS_UV" -eq 1 ] && echo "uv" || { [ "$HAS_PIPX" -eq 1 ] && echo "pipx" || { [ "$HAS_PIP" -eq 1 ] && echo "pip" || echo "missing"; }; })"
+printf "  %-22s %s\n" "graphify CLI:"    "$([ "$HAS_GRAPHIFY" -eq 1 ] && echo "OK ($GRAPHIFY_VER)" || echo "not installed yet (install.sh can install via uv/pipx/pip)")"
+if [ "$CONTAINER_RUNTIME" = "none" ]; then
+  printf "  %-22s %s\n" "Container runtime:" "MISSING (install Docker or Podman for local degoog)"
+else
+  printf "  %-22s %s\n" "Container runtime:" "$CONTAINER_RUNTIME ($([ "$RUNTIME_READY" -eq 1 ] && echo "daemon/runtime ready" || echo "NOT READY: $RUNTIME_ERR"))"
+  printf "  %-22s %s\n" "Compose tool:"      "$([ ${#COMPOSE_CMD[@]} -gt 0 ] && echo "OK ($COMPOSE_DESC)" || { [ "$CAN_AUTO_PODMAN_COMPOSE" -eq 1 ] && echo "missing (can auto-install podman-compose)" || echo "MISSING"; })"
+fi
+[ "$SELINUX_MODE" != "off" ] && printf "  %-22s %s\n" "SELinux:" "$SELINUX_MODE"
+printf "  %-22s %s\n" "Browser (Chrome):"  "$([ "$HAS_CHROME" -eq 1 ] && echo "OK ($CHROME_BIN)" || echo "not detected (optional for chrome_* tools)")"
+printf "  %-22s %s\n" "Prior pi-stack:"    "$PRIOR_STATUS${PRIOR_REASON:+ — $PRIOR_REASON}"
+echo "==========================================================================="
+echo ""
+
+# Fail fast on missing core requirements BEFORE touching anything
+MISSING_CORE=()
+[ "$HAS_PI" -eq 0 ] && MISSING_CORE+=("pi (npm install -g @earendil-works/pi-coding-agent && pi auth)")
+[ "$HAS_NODE" -eq 0 ] && MISSING_CORE+=("node >= 24.15.0 (https://nodejs.org/)")
+[ "$HAS_NPM" -eq 0 ] && MISSING_CORE+=("npm / npx (bundled with Node.js)")
+[ "$HAS_GIT" -eq 0 ] && MISSING_CORE+=("git")
+
+if [ ${#MISSING_CORE[@]} -gt 0 ]; then
+  LAST_ERROR_HINT="Install the missing core prerequisites listed above and re-run ./install.sh."
+  err "Missing required core tool(s):"
+  for m in "${MISSING_CORE[@]}"; do
+    echo "  - $m" >&2
+  done
+  exit 1
+fi
+
+if [ "$NODE_OK" -eq 0 ]; then
+  warn "Node.js v$NODE_VER is older than 24.15.0 — context-mode requires Node >= 24.15.0."
+fi
+
+# ---------------------------------------------------------------------------
+# 2. Interactive Guided Wizard (or Explicit Non-Interactive Validation)
+# ---------------------------------------------------------------------------
+CURRENT_STEP="wizard"
+INSTALL_PODMAN_COMPOSE_IF_NEEDED=0
+
+if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
+  if [ "$PRIOR_STATUS" = "failed" ] || [ "$PRIOR_STATUS" = "in_progress" ] || [ "$PRIOR_STATUS" = "legacy-broken" ]; then
+    warn "Detected an incomplete/failed prior install: $PRIOR_REASON"
+    echo "    This installer will archive all leftover artifacts into a backup folder,"
+    echo "    purge broken containers/configs while keeping your original baseline backup,"
+    echo "    and perform a fresh install."
+    echo ""
+  fi
+
+  # Choose Degoog Mode if not passed via CLI flags
+  if [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ -z "$DEGOOG_MODE" ]; then
+    local_status="ready: $COMPOSE_DESC"
+    if [ "$CONTAINER_RUNTIME" = "none" ]; then
+      local_status="missing Docker/Podman"
+    elif [ "$RUNTIME_READY" -eq 0 ]; then
+      local_status="$CONTAINER_RUNTIME not ready"
+    elif [ ${#COMPOSE_CMD[@]} -eq 0 ]; then
+      if [ "$CAN_AUTO_PODMAN_COMPOSE" -eq 1 ]; then
+        local_status="podman ready; can auto-install podman-compose"
+      else
+        local_status="missing compose tool"
+      fi
+    fi
+
+    echo "How should web search (degoog) be configured?"
+    echo "  [1] Local self-hosted degoog (http://127.0.0.1:4444) [DEFAULT - Local-First] ($local_status)"
+    echo "  [2] Connect to an existing self-hosted degoog URL (e.g. LAN/Unraid server)"
+    echo "  [3] Use public https://degoog.org (explicit opt-out; no containers)"
+    while true; do
+      printf "Select option [1/2/3] (default 1): "
+      read -r choice
+      choice="${choice:-1}"
+      case "$choice" in
+        1)
+          DEGOOG_MODE="local"
+          break
+          ;;
+        2)
+          DEGOOG_MODE="url"
+          while true; do
+            printf "Enter degoog URL (e.g. http://192.168.1.50:4444): "
+            read -r u_in
+            u_in="${u_in%/}"
+            if ! validate_http_url "$u_in"; then
+              warn "Invalid HTTP(S) URL. Try again."
+              continue
+            fi
+            info "Probing $u_in ..."
+            if probe_degoog "$u_in"; then
+              ok "Reachable degoog endpoint at $u_in"
+              DEGOOG_URL_ARG="$u_in"
+              break
+            else
+              printf "Could not reach /readyz or /api/engines at %s. Save it anyway? [y/N]: " "$u_in"
+              read -r save_anyway
+              case "$save_anyway" in
+                y|Y|yes|YES) DEGOOG_URL_ARG="$u_in"; break ;;
+              esac
+            fi
+          done
+          break
+          ;;
+        3)
+          DEGOOG_MODE="public"
+          break
+          ;;
+        *)
+          warn "Please enter 1, 2, or 3."
+          ;;
+      esac
+    done
+    echo ""
+  fi
+
+  # Offer podman-compose userspace install if needed for local mode
+  if [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ "$DEGOOG_MODE" = "local" ] && [ "$CONTAINER_RUNTIME" = "podman" ] && [ ${#COMPOSE_CMD[@]} -eq 0 ] && [ "$CAN_AUTO_PODMAN_COMPOSE" -eq 1 ]; then
+    printf "podman is installed, but podman-compose is missing. Install podman-compose in userspace (no sudo)? [Y/n]: "
+    read -r pc_reply
+    case "${pc_reply:-y}" in
+      y|Y|yes|YES) INSTALL_PODMAN_COMPOSE_IF_NEEDED=1 ;;
+      *)
+        LAST_ERROR_HINT="Install podman-compose manually (e.g. 'uv tool install podman-compose' or your OS package manager) and re-run ./install.sh."
+        err "Cannot deploy local degoog without podman-compose."
+        exit 1
+        ;;
+    esac
+  fi
+
+  # Graphify CLI prompt
+  if [ "$SKIP_GRAPHIFY" -eq 0 ] && [ "$HAS_GRAPHIFY" -eq 0 ]; then
+    if [ "$HAS_UV" -eq 1 ] || [ "$HAS_PIPX" -eq 1 ] || [ "$HAS_PIP" -eq 1 ]; then
+      printf "Install graphifyy Python CLI for local AST code graphs? [Y/n]: "
+      read -r g_reply
+      case "${g_reply:-y}" in
+        y|Y|yes|YES) ;;
+        *) SKIP_GRAPHIFY=1 ;;
+      esac
+    else
+      warn "Neither uv, pipx, nor python3-pip was found; graphify CLI cannot be installed automatically."
+      printf "Continue without graphify CLI (you can install uv + graphifyy later)? [y/N]: "
+      read -r g_skip
+      case "$g_skip" in
+        y|Y|yes|YES) SKIP_GRAPHIFY=1 ;;
+        *)
+          LAST_ERROR_HINT="Install uv (https://docs.astral.sh/uv/) or pipx, then re-run ./install.sh."
+          exit 1
+          ;;
+      esac
+    fi
+  fi
+
+  # Pre-install summary confirmation
+  echo "Ready to install Pi Optimized Stack:"
+  echo "  - Backup dir:    $BACKUPS_ROOT"
+  echo "  - Pi packages:   $([ "$SKIP_PACKAGES" -eq 0 ] && echo "7 stock packages" || echo "skipped")"
+  echo "  - Skills:        $([ "$SKIP_SKILLS" -eq 0 ] && echo "impeccable + deep-research + research-bridge" || echo "skipped")"
+  echo "  - Graphify CLI:  $([ "$SKIP_GRAPHIFY" -eq 0 ] && echo "install/verify graphifyy" || echo "skipped")"
+  if [ "$SKIP_WEB_CONFIG" -eq 1 ]; then
+    echo "  - Web search:    skipped"
+  elif [ "$DEGOOG_MODE" = "local" ]; then
+    echo "  - Web search:    LOCAL self-hosted degoog (http://127.0.0.1:4444 via $CONTAINER_RUNTIME)"
+  elif [ "$DEGOOG_MODE" = "url" ]; then
+    echo "  - Web search:    self-hosted degoog ($DEGOOG_URL_ARG)"
+  else
+    echo "  - Web search:    public https://degoog.org (explicit opt-out)"
+  fi
+  echo ""
+  printf "Proceed with installation? [Y/n]: "
+  read -r proceed
+  case "${proceed:-y}" in
+    y|Y|yes|YES) ;;
+    *) echo "Installation cancelled before making any changes."; exit 0 ;;
+  esac
+else
+  # Non-interactive defaults: Local-First!
+  if [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ -z "$DEGOOG_MODE" ]; then
+    DEGOOG_MODE="local"
+  fi
+  if [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ "$DEGOOG_MODE" = "local" ] && [ "$CONTAINER_RUNTIME" = "podman" ] && [ ${#COMPOSE_CMD[@]} -eq 0 ] && [ "$CAN_AUTO_PODMAN_COMPOSE" -eq 1 ]; then
+    INSTALL_PODMAN_COMPOSE_IF_NEEDED=1
+  fi
+fi
+
+# Validate local degoog prerequisites UPFRONT (zero silent fallback!)
+if [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ "$DEGOOG_MODE" = "local" ]; then
+  if [ "$CONTAINER_RUNTIME" = "none" ]; then
+    err "Local self-hosted degoog is the default, but neither Docker nor Podman is installed."
+    print_runtime_install_help
+    exit 1
+  fi
+  if [ "$RUNTIME_READY" -eq 0 ]; then
+    err "$CONTAINER_RUNTIME is installed, but not ready: $RUNTIME_ERR"
+    if [ "$CONTAINER_RUNTIME" = "docker" ]; then
+      echo "Fix: sudo systemctl enable --now docker && sudo usermod -aG docker \"\$USER\" (then re-login)" >&2
+    else
+      echo "Fix: check 'podman info' (on macOS: 'podman machine init && podman machine start')" >&2
+    fi
+    exit 1
+  fi
+  if [ ${#COMPOSE_CMD[@]} -eq 0 ] && [ "$INSTALL_PODMAN_COMPOSE_IF_NEEDED" -eq 0 ]; then
+    err "$CONTAINER_RUNTIME is installed, but no compose tool (docker compose / podman-compose) was found."
+    print_runtime_install_help
+    exit 1
+  fi
+elif [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ "$DEGOOG_MODE" = "url" ]; then
+  DEGOOG_URL_ARG="${DEGOOG_URL_ARG%/}"
+  if ! validate_http_url "$DEGOOG_URL_ARG"; then
+    err "Invalid --degoog-url: '$DEGOOG_URL_ARG' (must be http:// or https://)"
+    exit 1
+  fi
+fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  info "[DRY RUN] Would back up existing files under $PI_AGENT_DIR, $PONYTAIL_CFG, and $WEB_SEARCH_CFG"
-  info "[DRY RUN] Would install 7 Pi npm packages including pi-web-access (unless --skip-packages)"
-  info "[DRY RUN] Would install impeccable + deep-research via npx skills (unless --skip-skills)"
-  info "[DRY RUN] Would install graphifyy CLI via uv/pipx/pip if missing (unless --skip-graphify)"
-  if [ "$AUTO_DEGOOG" -eq 1 ]; then
-    info "[DRY RUN] Would deploy bundled self-hosted degoog stack to $PI_AGENT_DIR/degoog (http://127.0.0.1:4444)"
+  info "[DRY RUN] No files or containers were modified."
+  info "[DRY RUN] Would preserve baseline backup in $BACKUPS_ROOT"
+  if [ "$PRIOR_STATUS" = "failed" ] || [ "$PRIOR_STATUS" = "in_progress" ] || [ "$PRIOR_STATUS" = "legacy-broken" ]; then
+    info "[DRY RUN] Would archive & purge leftover failed-run artifacts before reinstalling"
   fi
-  info "[DRY RUN] Would configure degoog in $WEB_SEARCH_CFG (unless --skip-web-config)"
-  info "[DRY RUN] Would install APPEND_SYSTEM.md, AGENTS.md, lazy-browser-tools.ts, workflow-gate.ts, research-bridge, 6 subagents, ponytail config"
-  info "[DRY RUN] Would smart-merge $PI_AGENT_DIR/settings.json preserving your existing provider/model/custom settings"
+  info "[DRY RUN] Mode: ${DEGOOG_MODE:-skipped}"
   exit 0
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Backup existing user state
+# 3. Baseline-Preserving Backup + Failed-Run Artifact Archiving & Cleanup
 # ---------------------------------------------------------------------------
+CURRENT_STEP="backup-and-cleanup"
 STAMP="$(date +%Y%m%d-%H%M%S)"
-BACKUP_DIR="$PI_AGENT_DIR/backups/pi-stack-preinstall-$STAMP"
-mkdir -p "$BACKUP_DIR/files" "$PI_AGENT_DIR"
+mkdir -p "$BACKUPS_ROOT" "$PI_AGENT_DIR"
 
-info "Backing up your current setup to: $BACKUP_DIR"
+# Promote legacy earliest backup as immutable baseline if baseline pointer is missing
+if [ ! -f "$BASELINE_PTR" ]; then
+  if [ -f "$LATEST_PTR" ] && [ -d "$(cat "$LATEST_PTR" 2>/dev/null || true)" ]; then
+    EARLIEST_LEGACY="$(ls -1d "$BACKUPS_ROOT"/pi-stack-preinstall-* 2>/dev/null | head -n 1 || true)"
+    if [ -n "$EARLIEST_LEGACY" ] && [ -d "$EARLIEST_LEGACY" ]; then
+      printf '%s\n' "$EARLIEST_LEGACY" > "$BASELINE_PTR"
+    else
+      cp "$LATEST_PTR" "$BASELINE_PTR"
+    fi
+  fi
+fi
+
+IS_BASELINE_RUN=0
+if [ ! -f "$BASELINE_PTR" ]; then
+  IS_BASELINE_RUN=1
+  RUN_BACKUP_DIR="$BACKUPS_ROOT/pi-stack-baseline-$STAMP"
+else
+  RUN_BACKUP_DIR="$BACKUPS_ROOT/pi-stack-run-$STAMP"
+fi
+mkdir -p "$RUN_BACKUP_DIR/files"
+touch "$RUN_BACKUP_DIR/existed.list"
 
 backup_item() {
   local src="$1"
   local rel="$2"
+  local dest="$RUN_BACKUP_DIR/files/$rel"
   if [ -e "$src" ] || [ -L "$src" ]; then
-    mkdir -p "$(dirname "$BACKUP_DIR/files/$rel")"
-    cp -a "$src" "$BACKUP_DIR/files/$rel"
-    echo "$rel" >> "$BACKUP_DIR/existed.list"
+    mkdir -p "$(dirname "$dest")"
+    cp -a "$src" "$dest"
+    echo "$rel" >> "$RUN_BACKUP_DIR/existed.list"
   fi
 }
 
-touch "$BACKUP_DIR/existed.list"
+info "Saving backup snapshot to: $RUN_BACKUP_DIR"
 backup_item "$PI_AGENT_DIR/settings.json" "pi/settings.json"
 backup_item "$WEB_SEARCH_CFG" "pi/web-search.json"
-printf '%s\n' "$WEB_SEARCH_CFG" > "$BACKUP_DIR/web-search-cfg-path.txt"
+printf '%s\n' "$WEB_SEARCH_CFG" > "$RUN_BACKUP_DIR/web-search-cfg-path.txt"
 backup_item "$PI_AGENT_DIR/SYSTEM.md" "pi/SYSTEM.md"
 backup_item "$PI_AGENT_DIR/APPEND_SYSTEM.md" "pi/APPEND_SYSTEM.md"
 backup_item "$PI_AGENT_DIR/AGENTS.md" "pi/AGENTS.md"
@@ -174,30 +687,106 @@ backup_item "$PI_AGENT_DIR/extensions" "pi/extensions"
 backup_item "$PI_AGENT_DIR/skills" "pi/skills"
 backup_item "$PI_AGENT_DIR/degoog" "pi/degoog"
 backup_item "$PONYTAIL_CFG" "ponytail/config.json"
+backup_item "$SHELL_RC" "shell/rc"
+printf '%s\n' "$SHELL_RC" > "$RUN_BACKUP_DIR/shell-rc-path.txt"
 
-node -e '
-  const fs = require("fs");
-  let pkgs = [];
-  try {
-    const s = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-    pkgs = (s.packages || []).map(p => typeof p === "string" ? p : p?.source).filter(Boolean);
-  } catch {}
-  fs.writeFileSync(process.argv[2], JSON.stringify(pkgs, null, 2) + "\n");
-' "$PI_AGENT_DIR/settings.json" "$BACKUP_DIR/preexisting-packages.json"
+PREV_LATEST_DIR="$(cat "$LATEST_PTR" 2>/dev/null || true)"
+if [ "$IS_BASELINE_RUN" -eq 1 ]; then
+  printf '%s\n' "$RUN_BACKUP_DIR" > "$BASELINE_PTR"
+  ok "Immutable baseline backup recorded."
+else
+  ok "Baseline backup preserved at: $(cat "$BASELINE_PTR")"
+fi
+printf '%s\n' "$RUN_BACKUP_DIR" > "$LATEST_PTR"
 
-node -e '
-  const fs = require("fs");
-  let skills = [];
-  try { skills = fs.readdirSync(process.argv[1]); } catch {}
-  fs.writeFileSync(process.argv[2], JSON.stringify(skills, null, 2) + "\n");
-' "$AGENTS_SKILLS_DIR" "$BACKUP_DIR/preexisting-agent-skills.json"
+# Record preexisting packages/skills against the BASELINE if available
+BASELINE_DIR="$(cat "$BASELINE_PTR")"
+if [ "$IS_BASELINE_RUN" -eq 1 ] || [ ! -f "$BASELINE_DIR/preexisting-packages.json" ]; then
+  node -e '
+    const fs = require("fs");
+    let pkgs = [];
+    try {
+      const s = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      pkgs = (s.packages || []).map(p => typeof p === "string" ? p : p?.source).filter(Boolean);
+    } catch {}
+    fs.writeFileSync(process.argv[2], JSON.stringify(pkgs, null, 2) + "\n");
+  ' "$PI_AGENT_DIR/settings.json" "$RUN_BACKUP_DIR/preexisting-packages.json"
+else
+  cp "$BASELINE_DIR/preexisting-packages.json" "$RUN_BACKUP_DIR/preexisting-packages.json"
+fi
 
-printf '%s\n' "$BACKUP_DIR" > "$PI_AGENT_DIR/backups/.pi-stack-latest-backup"
-ok "Backup complete."
+if [ "$IS_BASELINE_RUN" -eq 1 ] || [ ! -f "$BASELINE_DIR/preexisting-agent-skills.json" ]; then
+  node -e '
+    const fs = require("fs");
+    let skills = [];
+    try { skills = fs.readdirSync(process.argv[1]); } catch {}
+    fs.writeFileSync(process.argv[2], JSON.stringify(skills, null, 2) + "\n");
+  ' "$AGENTS_SKILLS_DIR" "$RUN_BACKUP_DIR/preexisting-agent-skills.json"
+else
+  cp "$BASELINE_DIR/preexisting-agent-skills.json" "$RUN_BACKUP_DIR/preexisting-agent-skills.json"
+fi
+
+# Clean up any leftover failed/incomplete artifacts (archiving them inside RUN_BACKUP_DIR first!)
+cleanup_degoog_containers() {
+  local compose_dir="$1"
+  if [ -d "$compose_dir" ] && [ -f "$compose_dir/compose.yaml" ] && [ ${#COMPOSE_CMD[@]} -gt 0 ]; then
+    if [ "$CONTAINER_RUNTIME" = "docker" ]; then
+      (cd "$compose_dir" && "${COMPOSE_CMD[@]}" down -v --remove-orphans >/dev/null 2>&1 || true)
+    else
+      (cd "$compose_dir" && "${COMPOSE_CMD[@]}" down -v >/dev/null 2>&1 || true)
+    fi
+  fi
+  if [ "$CONTAINER_RUNTIME" != "none" ] && [ "$RUNTIME_READY" -eq 1 ]; then
+    for cname in degoog-degoog-1 degoog-postgres-1 degoog-flaresolverr-1 degoog-browserless-1 degoog-camoufox-1 degoog_degoog_1 degoog_postgres_1 degoog_flaresolverr_1 degoog_browserless_1 degoog_camoufox_1; do
+      "$CONTAINER_RUNTIME" rm -f "$cname" >/dev/null 2>&1 || true
+    done
+    local labeled_cids
+    labeled_cids="$("$CONTAINER_RUNTIME" ps -aq --filter "label=com.docker.compose.project=degoog" 2>/dev/null || true)"
+    if [ -n "$labeled_cids" ]; then
+      # shellcheck disable=SC2086
+      "$CONTAINER_RUNTIME" rm -f $labeled_cids >/dev/null 2>&1 || true
+    fi
+    "$CONTAINER_RUNTIME" network rm degoog_degoog-net degoog-net >/dev/null 2>&1 || true
+    "$CONTAINER_RUNTIME" volume rm degoog_postgres-data >/dev/null 2>&1 || true
+  fi
+}
+
+if [ "$PRIOR_STATUS" = "failed" ] || [ "$PRIOR_STATUS" = "in_progress" ] || [ "$PRIOR_STATUS" = "legacy-broken" ]; then
+  FAILED_ARCHIVE="$RUN_BACKUP_DIR/failed-run-artifacts"
+  mkdir -p "$FAILED_ARCHIVE"
+  info "Archiving & purging leftover artifacts from prior failed/incomplete run..."
+  for item in \
+    "$PI_AGENT_DIR/degoog" \
+    "$WEB_SEARCH_CFG" \
+    "$PI_AGENT_DIR/APPEND_SYSTEM.md" \
+    "$PI_AGENT_DIR/AGENTS.md" \
+    "$PI_AGENT_DIR/extensions/lazy-browser-tools.ts" \
+    "$PI_AGENT_DIR/extensions/workflow-gate.ts" \
+    "$PI_AGENT_DIR/skills/research-bridge" \
+    "$PI_AGENT_DIR/agents" \
+    "$PONYTAIL_CFG" \
+    "$STATE_FILE"; do
+    if [ -e "$item" ] || [ -L "$item" ]; then
+      cp -a "$item" "$FAILED_ARCHIVE/" 2>/dev/null || true
+    fi
+  done
+  if [ -d "$PI_AGENT_DIR/degoog" ] && [ ${#COMPOSE_CMD[@]} -gt 0 ]; then
+    (cd "$PI_AGENT_DIR/degoog" && "${COMPOSE_CMD[@]}" ps > "$FAILED_ARCHIVE/compose-ps.txt" 2>&1 || true)
+    (cd "$PI_AGENT_DIR/degoog" && "${COMPOSE_CMD[@]}" logs --tail=50 > "$FAILED_ARCHIVE/compose-logs.txt" 2>&1 || true)
+  fi
+
+  cleanup_degoog_containers "$PI_AGENT_DIR/degoog"
+  rm -rf "$PI_AGENT_DIR/degoog"
+  rm -f "$WEB_SEARCH_CFG"
+  ok "Archived failed-run artifacts to $FAILED_ARCHIVE and cleared stale degoog state."
+fi
+
+write_state_json "in_progress" "" ""
 
 # ---------------------------------------------------------------------------
-# 3. Install Pi packages
+# 4. Install Pi Packages
 # ---------------------------------------------------------------------------
+CURRENT_STEP="install-pi-packages"
 STACK_PACKAGES=(
   "npm:pi-web-access"
   "npm:pi-chrome-dev-tools"
@@ -213,38 +802,53 @@ if [ "$SKIP_PACKAGES" -eq 0 ]; then
   info "Installing Pi packages..."
   for pkg in "${STACK_PACKAGES[@]}"; do
     pkg_dir="${pkg#npm:}"
-    already="$(node -e '
+    had_baseline="$(node -e '
       const list = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
       console.log(list.includes(process.argv[2]) ? "yes" : "no");
-    ' "$BACKUP_DIR/preexisting-packages.json" "$pkg")"
-    if [ "$already" = "yes" ] && [ -d "$PI_AGENT_DIR/npm/node_modules/$pkg_dir" ]; then
+    ' "$RUN_BACKUP_DIR/preexisting-packages.json" "$pkg")"
+    if [ "$had_baseline" = "no" ]; then
+      INSTALLED_NEW_PACKAGES+=("$pkg")
+    fi
+    if [ -d "$PI_AGENT_DIR/npm/node_modules/$pkg_dir" ]; then
       ok "Already installed: $pkg"
     else
       info "Installing $pkg..."
+      LAST_ERROR_HINT="Check network/npm connectivity and run: pi install $pkg"
       pi install "$pkg"
-      [ "$already" = "no" ] && INSTALLED_NEW_PACKAGES+=("$pkg")
     fi
   done
 fi
 
 node -e '
-  require("fs").writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2), null, 2) + "\n");
-' "$BACKUP_DIR/added-packages.json" "${INSTALLED_NEW_PACKAGES[@]}"
+  const fs = require("fs");
+  const [outPath, prevDir, ...added] = process.argv.slice(1);
+  let prev = [];
+  try { prev = JSON.parse(fs.readFileSync(`${prevDir}/added-packages.json`, "utf8")); } catch {}
+  const merged = [...new Set([...(Array.isArray(prev) ? prev : []), ...added])];
+  fs.writeFileSync(outPath, JSON.stringify(merged, null, 2) + "\n");
+' "$RUN_BACKUP_DIR/added-packages.json" "${PREV_LATEST_DIR:-}" "${INSTALLED_NEW_PACKAGES[@]}"
 
 # ---------------------------------------------------------------------------
-# 4. Install universal skills (impeccable + deep-research)
+# 5. Install Universal Skills (impeccable + deep-research)
 # ---------------------------------------------------------------------------
+CURRENT_STEP="install-universal-skills"
 ADDED_SKILLS=()
 if [ "$SKIP_SKILLS" -eq 0 ]; then
   info "Installing universal Agent Skills (impeccable, deep-research)..."
   install_skill_if_missing() {
     local name="$1"
     local spec="$2"
+    local had_baseline
+    had_baseline="$(node -e '
+      const list = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      console.log(list.includes(process.argv[2]) ? "yes" : "no");
+    ' "$RUN_BACKUP_DIR/preexisting-agent-skills.json" "$name")"
+    [ "$had_baseline" = "no" ] && ADDED_SKILLS+=("$name")
     if [ -d "$AGENTS_SKILLS_DIR/$name" ]; then
       ok "Already installed: $name"
     else
+      LAST_ERROR_HINT="Ensure git and internet access work, then run: npx -y skills add $spec -g -y"
       npx -y skills add "$spec" -g -y
-      ADDED_SKILLS+=("$name")
     fi
   }
   install_skill_if_missing "impeccable" "pbakaus/impeccable@impeccable"
@@ -252,145 +856,227 @@ if [ "$SKIP_SKILLS" -eq 0 ]; then
 fi
 
 node -e '
-  require("fs").writeFileSync(process.argv[1], JSON.stringify(process.argv.slice(2), null, 2) + "\n");
-' "$BACKUP_DIR/added-skills.json" "${ADDED_SKILLS[@]}"
+  const fs = require("fs");
+  const [outPath, prevDir, ...added] = process.argv.slice(1);
+  let prev = [];
+  try { prev = JSON.parse(fs.readFileSync(`${prevDir}/added-skills.json`, "utf8")); } catch {}
+  const merged = [...new Set([...(Array.isArray(prev) ? prev : []), ...added])];
+  fs.writeFileSync(outPath, JSON.stringify(merged, null, 2) + "\n");
+' "$RUN_BACKUP_DIR/added-skills.json" "${PREV_LATEST_DIR:-}" "${ADDED_SKILLS[@]}"
 
 # ---------------------------------------------------------------------------
-# 5. Automatically install graphifyy Python CLI if missing
+# 6. Install graphifyy CLI & Ensure ~/.local/bin in PATH
 # ---------------------------------------------------------------------------
+CURRENT_STEP="install-graphify"
 GRAPHIFY_INSTALLER=""
+if [ -z "$GRAPHIFY_INSTALLER" ] && [ -n "${PREV_LATEST_DIR:-}" ] && [ -f "$PREV_LATEST_DIR/added-graphify.txt" ]; then
+  GRAPHIFY_INSTALLER="$(cat "$PREV_LATEST_DIR/added-graphify.txt" 2>/dev/null || true)"
+fi
+
 if [ "$SKIP_GRAPHIFY" -eq 0 ]; then
-  if command -v graphify >/dev/null 2>&1; then
-    ok "graphify CLI already installed: $(graphify --version 2>/dev/null || command -v graphify)"
+  if [ "$HAS_GRAPHIFY" -eq 1 ]; then
+    ok "graphify CLI already installed: $GRAPHIFY_VER"
   else
     info "Installing graphify CLI (graphifyy)..."
-    if command -v uv >/dev/null 2>&1; then
-      if uv tool install graphifyy; then
-        GRAPHIFY_INSTALLER="uv"
-        ok "Installed graphifyy via uv"
-      else
-        warn "uv tool install graphifyy failed; continuing without graphify CLI."
-      fi
-    elif command -v pipx >/dev/null 2>&1; then
-      if pipx install graphifyy; then
-        GRAPHIFY_INSTALLER="pipx"
-        ok "Installed graphifyy via pipx"
-      else
-        warn "pipx install graphifyy failed; continuing without graphify CLI."
-      fi
-    elif command -v python3 >/dev/null 2>&1; then
+    if [ "$HAS_UV" -eq 1 ]; then
+      uv tool install graphifyy && GRAPHIFY_INSTALLER="uv" && ok "Installed graphifyy via uv" || warn "uv tool install graphifyy failed."
+    elif [ "$HAS_PIPX" -eq 1 ]; then
+      pipx install graphifyy && GRAPHIFY_INSTALLER="pipx" && ok "Installed graphifyy via pipx" || warn "pipx install graphifyy failed."
+    elif [ "$HAS_PIP" -eq 1 ]; then
       if python3 -m pip install --user graphifyy 2>/dev/null || python3 -m pip install --user --break-system-packages graphifyy 2>/dev/null; then
         GRAPHIFY_INSTALLER="pip"
         ok "Installed graphifyy via pip --user"
       else
-        warn "Could not auto-install graphifyy (install uv or pipx, then run: uv tool install graphifyy)."
+        warn "pip install graphifyy failed."
       fi
     else
-      warn "Neither uv, pipx, nor python3 found — skipping graphifyy CLI install."
+      warn "Neither uv, pipx, nor python3-pip found — skipping graphifyy CLI install."
     fi
   fi
 fi
-printf '%s\n' "$GRAPHIFY_INSTALLER" > "$BACKUP_DIR/added-graphify.txt"
+printf '%s\n' "$GRAPHIFY_INSTALLER" > "$RUN_BACKUP_DIR/added-graphify.txt"
+
+# Ensure ~/.local/bin is in PATH in shell rc if missing
+ADDED_SHELL_PATH=0
+if ! echo ":$PATH:" | grep -q ":$HOME/.local/bin:"; then
+  if [ -x "$HOME/.local/bin/graphify" ] || [ -x "$HOME/.local/bin/podman-compose" ] || [ -n "$GRAPHIFY_INSTALLER" ]; then
+    touch "$SHELL_RC"
+    if ! grep -q '# >>> pi-stack path >>>' "$SHELL_RC" 2>/dev/null; then
+      printf '\n# >>> pi-stack path >>>\nexport PATH="$HOME/.local/bin:$PATH"\n# <<< pi-stack path <<<\n' >> "$SHELL_RC"
+      ADDED_SHELL_PATH=1
+      ok "Added ~/.local/bin to PATH in $SHELL_RC"
+    fi
+    export PATH="$HOME/.local/bin:$PATH"
+  fi
+fi
+printf '%s\n' "$ADDED_SHELL_PATH" > "$RUN_BACKUP_DIR/added-shell-path.txt"
 
 # ---------------------------------------------------------------------------
-# 6. Configure pi-web-access + optional self-hosted degoog Compose stack
+# 7. Configure pi-web-access & Self-Hosted Degoog (Local-First Default)
 # ---------------------------------------------------------------------------
+CURRENT_STEP="setup-degoog"
 STARTED_DEGOOG=0
+PODMAN_COMPOSE_INSTALLER=""
 DEGOOG_COMPOSE_DIR="$PI_AGENT_DIR/degoog"
+RESOLVED_DEGOOG_URL=""
 
 if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
-  RESOLVED_DEGOOG_URL="${DEGOOG_URL_ARG:-${DEGOOG_URL:-}}"
-  START_LOCAL_DEGOOG=0
-
-  if [ -z "$RESOLVED_DEGOOG_URL" ]; then
-    if [ "$AUTO_DEGOOG" -eq 1 ]; then
-      if probe_degoog "http://127.0.0.1:4444"; then
-        RESOLVED_DEGOOG_URL="http://127.0.0.1:4444"
-        ok "Detected running local degoog at $RESOLVED_DEGOOG_URL"
-      else
-        START_LOCAL_DEGOOG=1
+  if [ "$DEGOOG_MODE" = "local" ]; then
+    # Auto-install podman-compose in userspace if approved & needed
+    if [ "$CONTAINER_RUNTIME" = "podman" ] && [ ${#COMPOSE_CMD[@]} -eq 0 ] && [ "$INSTALL_PODMAN_COMPOSE_IF_NEEDED" -eq 1 ]; then
+      info "Installing podman-compose in userspace (no sudo)..."
+      if [ "$HAS_UV" -eq 1 ]; then
+        uv tool install podman-compose && PODMAN_COMPOSE_INSTALLER="uv"
+      elif [ "$HAS_PIPX" -eq 1 ]; then
+        pipx install podman-compose && PODMAN_COMPOSE_INSTALLER="pipx"
+      elif [ "$HAS_PIP" -eq 1 ]; then
+        (python3 -m pip install --user podman-compose 2>/dev/null || python3 -m pip install --user --break-system-packages podman-compose) && PODMAN_COMPOSE_INSTALLER="pip"
       fi
-    elif [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
-      printf "Enter self-hosted degoog URL (e.g. http://192.168.1.50:4444), 'local' to deploy Docker/Podman stack on 127.0.0.1:4444, or Enter for public https://degoog.org: "
-      read -r user_degoog_choice
-      if [ "$user_degoog_choice" = "local" ] || [ "$user_degoog_choice" = "LOCAL" ]; then
-        if probe_degoog "http://127.0.0.1:4444"; then
-          RESOLVED_DEGOOG_URL="http://127.0.0.1:4444"
-          ok "Detected running local degoog at $RESOLVED_DEGOOG_URL"
-        else
-          START_LOCAL_DEGOOG=1
-        fi
-      else
-        RESOLVED_DEGOOG_URL="${user_degoog_choice%/}"
+      export PATH="$HOME/.local/bin:$PATH"
+      detect_container_stack
+      if [ ${#COMPOSE_CMD[@]} -eq 0 ]; then
+        LAST_ERROR_HINT="podman-compose installation succeeded or failed without landing on PATH. Ensure ~/.local/bin is in PATH and re-run."
+        err "podman-compose is still unavailable after install attempt."
+        exit 1
       fi
+      ok "Installed podman-compose ($PODMAN_COMPOSE_INSTALLER)"
+      printf '%s\n' "$PODMAN_COMPOSE_INSTALLER" > "$RUN_BACKUP_DIR/added-podman-compose.txt"
     fi
-  fi
-  RESOLVED_DEGOOG_URL="${RESOLVED_DEGOOG_URL%/}"
 
-  if [ "$START_LOCAL_DEGOOG" -eq 1 ]; then
-    CONTAINER_BIN="$(detect_compose_bin || true)"
-    BUNDLED_DEGOOG="$SCRIPT_DIR/degoog"
-    if [ -n "$CONTAINER_BIN" ] && [ -f "$BUNDLED_DEGOOG/compose.yaml" ]; then
-      info "Deploying self-hosted degoog stack via $CONTAINER_BIN compose in $DEGOOG_COMPOSE_DIR..."
+    if probe_degoog "http://127.0.0.1:4444"; then
+      RESOLVED_DEGOOG_URL="http://127.0.0.1:4444"
+      ok "Live local degoog already responding at $RESOLVED_DEGOOG_URL"
+    else
+      if ! check_port_free 4444; then
+        LAST_ERROR_HINT="Port 127.0.0.1:4444 is already in use by another process (not responding as degoog /readyz). Stop that service or set a different port, then re-run ./install.sh."
+        err "Port 4444 is already occupied."
+        exit 1
+      fi
+
+      BUNDLED_DEGOOG="$SCRIPT_DIR/degoog"
+      if [ ! -f "$BUNDLED_DEGOOG/compose.yaml" ]; then
+        LAST_ERROR_HINT="Missing $BUNDLED_DEGOOG/compose.yaml in your pi-stack checkout."
+        err "Bundled degoog/compose.yaml not found."
+        exit 1
+      fi
+
+      info "Deploying local self-hosted degoog stack via ${COMPOSE_CMD[*]} in $DEGOOG_COMPOSE_DIR..."
       mkdir -p "$DEGOOG_COMPOSE_DIR/data"
       cp -a "$BUNDLED_DEGOOG/compose.yaml" "$DEGOOG_COMPOSE_DIR/compose.yaml"
       cp -a "$BUNDLED_DEGOOG/.env.example" "$DEGOOG_COMPOSE_DIR/.env.example"
       cp -a "$BUNDLED_DEGOOG/camoufox" "$DEGOOG_COMPOSE_DIR/"
 
-      if [ ! -f "$DEGOOG_COMPOSE_DIR/.env" ]; then
-        node -e '
-          const fs = require("fs");
-          const crypto = require("crypto");
-          const uid = process.getuid ? process.getuid() : 1000;
-          const gid = process.getgid ? process.getgid() : 1000;
-          const tz = process.env.TZ || "UTC";
-          const pgPass = crypto.randomBytes(24).toString("hex");
-          const adminPass = crypto.randomBytes(24).toString("hex");
-          const envContent = [
-            `PUID=${uid}`,
-            `PGID=${gid}`,
-            `TZ=${tz}`,
-            `DEGOOG_HOST_BIND=127.0.0.1`,
-            `POSTGRES_PASSWORD=${pgPass}`,
-            `DEGOOG_SETTINGS_PASSWORDS=${adminPass}`,
-          ].join("\n") + "\n";
-          fs.writeFileSync(process.argv[1], envContent, { mode: 0o600 });
-        ' "$DEGOOG_COMPOSE_DIR/.env"
-        ok "Generated randomized credentials in $DEGOOG_COMPOSE_DIR/.env"
+      DEGOOG_PUID="$(id -u)"
+      DEGOOG_PGID="$(id -g)"
+      if [ "$CONTAINER_RUNTIME" = "podman" ]; then
+        # Rootless Podman maps container UID 0 to the host user cleanly
+        DEGOOG_PUID=0
+        DEGOOG_PGID=0
+      fi
+      MOUNT_OPTS=""
+      if [ "$SELINUX_MODE" = "Enforcing" ] || [ "$SELINUX_MODE" = "Permissive" ]; then
+        MOUNT_OPTS=":Z"
       fi
 
-      if (cd "$DEGOOG_COMPOSE_DIR" && "$CONTAINER_BIN" compose up -d --build); then
-        STARTED_DEGOOG=1
-        RESOLVED_DEGOOG_URL="http://127.0.0.1:4444"
-        info "Waiting for local degoog to become ready on $RESOLVED_DEGOOG_URL..."
-        degoog_ready=0
-        for _ in $(seq 1 20); do
-          if probe_degoog "$RESOLVED_DEGOOG_URL"; then
-            degoog_ready=1
-            ok "Local degoog is live at $RESOLVED_DEGOOG_URL"
-            break
-          fi
-          sleep 2
-        done
-        if [ "$degoog_ready" -eq 0 ]; then
-          warn "Local degoog containers started, but /readyz did not answer within 40s (still warming up); saving URL anyway."
-        fi
-      else
-        warn "Failed to start local degoog stack; falling back to public https://degoog.org."
-        RESOLVED_DEGOOG_URL=""
+      node -e '
+        const fs = require("fs");
+        const crypto = require("crypto");
+        const [envPath, puid, pgid, tz, mountOpts] = process.argv.slice(1);
+        const pgPass = crypto.randomBytes(24).toString("hex");
+        const adminPass = crypto.randomBytes(24).toString("hex");
+        const content = [
+          `PUID=${puid}`,
+          `PGID=${pgid}`,
+          `TZ=${tz}`,
+          `DEGOOG_HOST_BIND=127.0.0.1`,
+          `DEGOOG_HOST_PORT=4444`,
+          `DEGOOG_DATA_MOUNT_OPTS=${mountOpts}`,
+          `POSTGRES_PASSWORD=${pgPass}`,
+          `DEGOOG_SETTINGS_PASSWORDS=${adminPass}`,
+        ].join("\n") + "\n";
+        fs.writeFileSync(envPath, content, { mode: 0o600 });
+      ' "$DEGOOG_COMPOSE_DIR/.env" "$DEGOOG_PUID" "$DEGOOG_PGID" "${TZ:-UTC}" "$MOUNT_OPTS"
+      ok "Generated randomized credentials in $DEGOOG_COMPOSE_DIR/.env (SELinux opts: '${MOUNT_OPTS:-none}')"
+
+      COMPOSE_UP_LOG="$RUN_BACKUP_DIR/degoog-compose-up.log"
+      LAST_ERROR_HINT="Check $COMPOSE_UP_LOG and verify '$CONTAINER_RUNTIME info' + internet access to ghcr.io / docker.io, then re-run ./install.sh."
+      printf '1\n' > "$RUN_BACKUP_DIR/started-degoog.txt"
+      if ! (cd "$DEGOOG_COMPOSE_DIR" && "${COMPOSE_CMD[@]}" up -d --build 2>&1 | tee "$COMPOSE_UP_LOG"); then
+        err "Failed to build/start local degoog containers. See log: $COMPOSE_UP_LOG"
+        exit 1
       fi
-    else
-      warn "docker/podman compose not found or bundled degoog/ missing; falling back to public https://degoog.org."
+      STARTED_DEGOOG=1
+      RESOLVED_DEGOOG_URL="http://127.0.0.1:4444"
+
+      info "Waiting up to 120s for local degoog /readyz at $RESOLVED_DEGOOG_URL..."
+      degoog_ready=0
+      for i in $(seq 1 40); do
+        if probe_degoog "$RESOLVED_DEGOOG_URL"; then
+          degoog_ready=1
+          ok "Local degoog is live at $RESOLVED_DEGOOG_URL"
+          break
+        fi
+        # Abort early if any container crashed/exited
+        dead_ct="$("$CONTAINER_RUNTIME" ps -a --filter "label=com.docker.compose.project=degoog" --filter "status=exited" --format '{{.Names}}' 2>/dev/null || true)"
+        if [ -n "$dead_ct" ] && [ "$i" -gt 5 ]; then
+          err "Container(s) exited unexpectedly: $dead_ct"
+          (cd "$DEGOOG_COMPOSE_DIR" && "${COMPOSE_CMD[@]}" ps >&2 || true)
+          (cd "$DEGOOG_COMPOSE_DIR" && "${COMPOSE_CMD[@]}" logs --tail=35 >&2 || true)
+          LAST_ERROR_HINT="Inspect the container logs above, fix the cause (often SELinux/volume permissions or image pull), and re-run ./install.sh."
+          exit 1
+        fi
+        sleep 3
+      done
+
+      if [ "$degoog_ready" -eq 0 ]; then
+        (cd "$DEGOOG_COMPOSE_DIR" && "${COMPOSE_CMD[@]}" ps >&2 || true)
+        (cd "$DEGOOG_COMPOSE_DIR" && "${COMPOSE_CMD[@]}" logs --tail=35 >&2 || true)
+        LAST_ERROR_HINT="Local degoog did not pass /readyz within 120s. Inspect the compose logs above and re-run ./install.sh."
+        err "Local degoog failed readiness check (refusing to fall back to public degoog.org)."
+        exit 1
+      fi
+
+      # Live search API smoke check
+      if ! node -e '
+        (async () => {
+          const r = await fetch("http://127.0.0.1:4444/api/search", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query: "pi coding agent", type: "web", page: 1 }),
+            signal: AbortSignal.timeout(15000),
+          });
+          if (!r.ok) process.exit(1);
+          const d = await r.json();
+          process.exit(Array.isArray(d?.results) ? 0 : 1);
+        })();
+      '; then
+        warn "/readyz is up, but /api/search smoke test returned non-OK (engines may still be initializing)."
+      else
+        ok "Live local degoog /api/search smoke check passed!"
+      fi
     fi
+  elif [ "$DEGOOG_MODE" = "url" ]; then
+    RESOLVED_DEGOOG_URL="$DEGOOG_URL_ARG"
+    if probe_degoog "$RESOLVED_DEGOOG_URL"; then
+      ok "Verified self-hosted degoog at $RESOLVED_DEGOOG_URL"
+    else
+      warn "Could not reach /readyz or /api/engines at $RESOLVED_DEGOOG_URL right now; writing URL anyway."
+    fi
+  else
+    # Explicit public opt-out
+    RESOLVED_DEGOOG_URL=""
+    warn "Using public https://degoog.org (explicitly requested via --public-degoog / [3])."
   fi
 
-  # Optional: if self-hosted degoog is reachable right now, prefer fast non-CAPTCHA engines
+  # Auto-select fast non-CAPTCHA engines when self-hosted degoog /api/engines responds
   FAST_ENGINES_JSON=""
-  if [ -n "$RESOLVED_DEGOOG_URL" ] && command -v curl >/dev/null 2>&1; then
-    if ENGINES_RAW="$(curl -sS --max-time 4 "${RESOLVED_DEGOOG_URL}/api/engines" 2>/dev/null)"; then
-      FAST_ENGINES_JSON="$(node -e '
+  if [ -n "$RESOLVED_DEGOOG_URL" ]; then
+    FAST_ENGINES_JSON="$(node -e '
+      (async () => {
         try {
-          const d = JSON.parse(process.argv[1]);
+          const r = await fetch(`${process.argv[1]}/api/engines`, { signal: AbortSignal.timeout(4000) });
+          if (!r.ok) return;
+          const d = await r.json();
           const web = (d.engines || []).filter(e => Array.isArray(e.searchTypes) && e.searchTypes.includes("web")).map(e => e.id);
           const preferred = [
             "degoog-org-official-extensions-duckduckgo-engine",
@@ -401,8 +1087,8 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
           ].filter(id => web.includes(id));
           if (preferred.length >= 2) console.log(JSON.stringify(preferred));
         } catch {}
-      ' "$ENGINES_RAW" 2>/dev/null || true)"
-    fi
+      })();
+    ' "$RESOLVED_DEGOOG_URL" 2>/dev/null || true)"
   fi
 
   info "Writing $WEB_SEARCH_CFG..."
@@ -410,9 +1096,7 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
   node -e '
     const fs = require("fs");
     const net = require("net");
-    const cfgPath = process.argv[1];
-    const degoogUrl = process.argv[2];
-    const fastEnginesRaw = process.argv[3];
+    const [cfgPath, degoogUrl, fastEnginesRaw] = process.argv.slice(1);
 
     let cfg = {};
     try { cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")); } catch {}
@@ -442,17 +1126,11 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
       const u = new URL(degoogUrl);
       const host = u.hostname.replace(/^\[|\]$/g, "");
       const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
-      if (u.protocol === "http:") {
-        cfg.allowHttpBaseUrls = true;
-      }
-      // Explicitly allow loopback or private-LAN CIDR in ssrf.allowRanges
-      if (host === "127.0.0.1") {
-        addAllowRanges(["127.0.0.1/32"]);
-      } else if (host === "::1") {
-        addAllowRanges(["::1/128"]);
-      } else if (host === "localhost") {
-        addAllowRanges(["127.0.0.1/32", "::1/128"]);
-      } else if (net.isIPv4(host) && !isLoopback) {
+      if (u.protocol === "http:") cfg.allowHttpBaseUrls = true;
+      if (host === "127.0.0.1") addAllowRanges(["127.0.0.1/32"]);
+      else if (host === "::1") addAllowRanges(["::1/128"]);
+      else if (host === "localhost") addAllowRanges(["127.0.0.1/32", "::1/128"]);
+      else if (net.isIPv4(host) && !isLoopback) {
         const parts = host.split(".").map(Number);
         const isPrivate =
           parts[0] === 10 ||
@@ -461,6 +1139,8 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
           (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127);
         if (isPrivate) addAllowRanges([`${host}/32`]);
       }
+    } else {
+      delete cfg.degoogBaseUrl;
     }
 
     if (fastEnginesRaw) {
@@ -474,11 +1154,21 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
   ' "$WEB_SEARCH_CFG" "$RESOLVED_DEGOOG_URL" "$FAST_ENGINES_JSON"
   ok "Configured degoog in $WEB_SEARCH_CFG"
 fi
-printf '%s\n' "$STARTED_DEGOOG" > "$BACKUP_DIR/started-degoog.txt"
+
+if [ "$STARTED_DEGOOG" -eq 0 ] && [ -n "${PREV_LATEST_DIR:-}" ] && [ -f "$PREV_LATEST_DIR/started-degoog.txt" ]; then
+  STARTED_DEGOOG="$(cat "$PREV_LATEST_DIR/started-degoog.txt" 2>/dev/null || echo 0)"
+fi
+PODMAN_COMPOSE_PREV=""
+if [ -z "$PODMAN_COMPOSE_INSTALLER" ] && [ -n "${PREV_LATEST_DIR:-}" ] && [ -f "$PREV_LATEST_DIR/added-podman-compose.txt" ]; then
+  PODMAN_COMPOSE_PREV="$(cat "$PREV_LATEST_DIR/added-podman-compose.txt" 2>/dev/null || true)"
+fi
+printf '%s\n' "$STARTED_DEGOOG" > "$RUN_BACKUP_DIR/started-degoog.txt"
+printf '%s\n' "${PODMAN_COMPOSE_INSTALLER:-$PODMAN_COMPOSE_PREV}" > "$RUN_BACKUP_DIR/added-podman-compose.txt"
 
 # ---------------------------------------------------------------------------
-# 7. Install sanitized configs, extensions, bridge skill, and subagents
+# 8. Install Sanitized Configs, Extensions, Bridge Skill, and Subagents
 # ---------------------------------------------------------------------------
+CURRENT_STEP="install-configs"
 info "Installing APPEND_SYSTEM.md, AGENTS.md, extensions, skills, and subagents..."
 
 mkdir -p "$PI_AGENT_DIR/extensions" "$PI_AGENT_DIR/skills/research-bridge" "$PI_AGENT_DIR/agents" "$(dirname "$PONYTAIL_CFG")"
@@ -502,8 +1192,9 @@ cp "$CONFIG_DIR/agents/"*.md "$PI_AGENT_DIR/agents/"
 cp "$CONFIG_DIR/ponytail/config.json" "$PONYTAIL_CFG"
 
 # ---------------------------------------------------------------------------
-# 8. Smart-merge settings.json (preserves existing provider/model/theme/etc.)
+# 9. Smart-Merge settings.json (preserves existing provider/model/theme/etc.)
 # ---------------------------------------------------------------------------
+CURRENT_STEP="merge-settings"
 info "Smart-merging $PI_AGENT_DIR/settings.json (preserving your model/provider settings)..."
 
 HAS_MCP_JSON=0
@@ -523,7 +1214,6 @@ node -e '
   }
 
   // Ordered stack packages: context-mode & ponytail MUST load before graphify-pi
-  // so before_agent_start structured sections compose without clobbering.
   const orderedStack = [
     "npm:pi-web-access",
     "npm:pi-chrome-dev-tools",
@@ -570,17 +1260,26 @@ node -e '
 
   fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + "\n");
 ' "$PI_AGENT_DIR/settings.json" "$DISABLE_UNUSED_BUILTINS" "$HAS_MCP_JSON"
-
 ok "settings.json merged cleanly."
 
 # ---------------------------------------------------------------------------
-# 9. Post-install verification
+# 10. Post-Install Verification & Summary
 # ---------------------------------------------------------------------------
+CURRENT_STEP="verify"
 info "Verifying installation..."
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$PI_AGENT_DIR/settings.json"
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$PONYTAIL_CFG"
 [ -f "$WEB_SEARCH_CFG" ] && node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$WEB_SEARCH_CFG"
 ok "JSON configs valid."
+
+if [ "$SKIP_GRAPHIFY" -eq 0 ] && command -v graphify >/dev/null 2>&1; then
+  ok "graphify CLI verified: $(graphify --version 2>/dev/null || echo 'ready')"
+fi
+
+write_state_json "installed" "" ""
+INSTALL_COMPLETE=1
+
+WEB_STATUS_LINE="$( [ "$SKIP_WEB_CONFIG" -eq 1 ] && echo "skipped (--skip-web-config)" || echo "$WEB_SEARCH_CFG (provider: degoog${RESOLVED_DEGOOG_URL:+, endpoint: $RESOLVED_DEGOOG_URL})" )"
 
 cat <<EOF
 
@@ -588,17 +1287,21 @@ cat <<EOF
  Pi Optimized Stack installed successfully!
 ===========================================================================
 
-Backup saved at:
-  $BACKUP_DIR
+Baseline backup (original pre-stack setup):
+  $(cat "$BASELINE_PTR")
 
 Web search config:
-  $WEB_SEARCH_CFG (provider: degoog${RESOLVED_DEGOOG_URL:+, endpoint: $RESOLVED_DEGOOG_URL})
+  $WEB_STATUS_LINE
 
-To restore your exact previous setup at any time:
+IMPORTANT — Graphify is per-repo opt-in (NOT active globally by default):
+  To activate Graphify in any project, open Pi in that repo and run:
+    /graphify .
+  (Or run 'graphify update .' in your terminal, then check Pi's footer
+   for "graphify active · report available".)
+
+To restore your original setup at any time:
   $SCRIPT_DIR/restore.sh          # restore configs & web-search.json
-  $SCRIPT_DIR/restore.sh --full   # also remove newly installed packages/skills/graphify/degoog
+  $SCRIPT_DIR/restore.sh --full   # also remove packages, skills, graphify, & local degoog
 
-Next step:
-  Start 'pi' in any repo and check '/browser-tools status' or '/workflow-status'.
-  See README.md (and degoog/README.md) for the full workflow and slash-command cheat sheet.
+See README.md for the full prerequisite, workflow, and troubleshooting guide.
 EOF

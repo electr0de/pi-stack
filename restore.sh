@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # Pi Optimized Stack Restore / Rollback Script
-# Restores your exact pre-install Pi config, agents, extensions, skills, Ponytail config,
-# web-search.json, and (with --full) removes newly added packages, skills, graphifyy, and local degoog stack.
+# Restores your original baseline (or --latest) Pi config, agents, extensions, skills,
+# Ponytail config, web-search.json, shell PATH block, and (with --full) removes newly added
+# packages, skills, graphifyy, podman-compose, and local degoog containers/volumes.
 set -euo pipefail
 
 PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
 XDG_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"
 PONYTAIL_CFG="$XDG_CFG/ponytail/config.json"
 AGENTS_SKILLS_DIR="$HOME/.agents/skills"
-LATEST_PTR="$PI_AGENT_DIR/backups/.pi-stack-latest-backup"
+BACKUPS_ROOT="$PI_AGENT_DIR/backups"
+BASELINE_PTR="$BACKUPS_ROOT/.pi-stack-baseline-backup"
+LATEST_PTR="$BACKUPS_ROOT/.pi-stack-latest-backup"
+STATE_FILE="$PI_AGENT_DIR/.pi-stack-state.json"
 
 BACKUP_DIR=""
+USE_LATEST=0
 REMOVE_PACKAGES=0
 REMOVE_SKILLS=0
 REMOVE_EXTRAS=0
@@ -20,13 +25,15 @@ usage() {
   cat <<'EOF'
 Usage: ./restore.sh [options] [backup_dir]
 
-Restores your Pi configuration from a backup created by install.sh.
-If backup_dir is omitted, restores from the most recent backup.
+Restores your Pi configuration from the baseline backup created by install.sh
+(falling back to the latest backup if no baseline pointer exists).
 
 Options:
+  --latest            Restore from the latest run backup instead of the original baseline
   --remove-packages   Also `pi remove` npm packages newly installed by install.sh
   --remove-skills     Also remove universal skills (impeccable/deep-research) newly installed by install.sh
-  --remove-extras     Also uninstall newly added graphifyy CLI and stop/remove local degoog stack if started
+  --remove-extras     Also uninstall newly added graphifyy / podman-compose, strip shell PATH block,
+                      and stop/remove local degoog containers & volumes
   --full              Equivalent to --remove-packages --remove-skills --remove-extras
   -y, --yes           Skip confirmation prompt
   -h, --help          Show this help message
@@ -35,6 +42,7 @@ EOF
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --latest) USE_LATEST=1 ;;
     --remove-packages) REMOVE_PACKAGES=1 ;;
     --remove-skills) REMOVE_SKILLS=1 ;;
     --remove-extras) REMOVE_EXTRAS=1 ;;
@@ -53,10 +61,12 @@ ok()   { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
 err()  { printf '\033[1;31m[ERR]\033[0m %s\n' "$*" >&2; }
 
 if [ -z "$BACKUP_DIR" ]; then
-  if [ -f "$LATEST_PTR" ]; then
+  if [ "$USE_LATEST" -eq 0 ] && [ -f "$BASELINE_PTR" ]; then
+    BACKUP_DIR="$(cat "$BASELINE_PTR")"
+  elif [ -f "$LATEST_PTR" ]; then
     BACKUP_DIR="$(cat "$LATEST_PTR")"
   else
-    err "No backup directory specified and no latest backup pointer found at $LATEST_PTR"
+    err "No backup directory specified and no backup pointer found under $BACKUPS_ROOT"
     exit 1
   fi
 fi
@@ -64,6 +74,15 @@ fi
 if [ ! -d "$BACKUP_DIR" ] || [ ! -f "$BACKUP_DIR/existed.list" ]; then
   err "Invalid backup directory: $BACKUP_DIR"
   exit 1
+fi
+
+# When restoring baseline after multiple retries, cumulative added-* tracking may live in LATEST_PTR
+TRACKING_DIR="$BACKUP_DIR"
+if [ -f "$LATEST_PTR" ]; then
+  LATEST_DIR="$(cat "$LATEST_PTR" 2>/dev/null || true)"
+  if [ -n "$LATEST_DIR" ] && [ -d "$LATEST_DIR" ] && [ -f "$LATEST_DIR/added-packages.json" ]; then
+    TRACKING_DIR="$LATEST_DIR"
+  fi
 fi
 
 info "Backup to restore: $BACKUP_DIR"
@@ -94,34 +113,72 @@ restore_item() {
 }
 
 # Remove newly added Pi packages BEFORE restoring settings.json so `pi remove` finds them cleanly
-if [ "$REMOVE_PACKAGES" -eq 1 ] && [ -f "$BACKUP_DIR/added-packages.json" ]; then
+if [ "$REMOVE_PACKAGES" -eq 1 ] && [ -f "$TRACKING_DIR/added-packages.json" ]; then
   info "Removing Pi packages newly installed by install.sh..."
   while IFS= read -r pkg <&3; do
     [ -z "$pkg" ] && continue
     pi remove "$pkg" </dev/null || warn "Could not remove $pkg (may already be absent)"
   done 3< <(node -e '
     for (const p of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))) console.log(p);
-  ' "$BACKUP_DIR/added-packages.json")
+  ' "$TRACKING_DIR/added-packages.json")
 fi
 
-# Stop local degoog stack started by install.sh BEFORE restore_item handles ~/.pi/agent/degoog
-if [ "$REMOVE_EXTRAS" -eq 1 ] && [ -f "$BACKUP_DIR/started-degoog.txt" ] && [ "$(cat "$BACKUP_DIR/started-degoog.txt")" = "1" ]; then
+# Stop & remove local degoog stack if started by install.sh (or if leftover under ~/.pi/agent/degoog)
+if [ "$REMOVE_EXTRAS" -eq 1 ]; then
   DEGOOG_COMPOSE_DIR="$PI_AGENT_DIR/degoog"
-  if [ -d "$DEGOOG_COMPOSE_DIR" ]; then
-    if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-      (cd "$DEGOOG_COMPOSE_DIR" && docker compose down -v) && ok "Stopped local degoog stack (docker)" || true
-    elif command -v podman >/dev/null 2>&1 && podman compose version >/dev/null 2>&1; then
-      (cd "$DEGOOG_COMPOSE_DIR" && podman compose down -v) && ok "Stopped local degoog stack (podman)" || true
+  STARTED_FLAG=0
+  if [ -f "$TRACKING_DIR/started-degoog.txt" ] && [ "$(cat "$TRACKING_DIR/started-degoog.txt")" = "1" ]; then
+    STARTED_FLAG=1
+  elif [ -f "$BACKUP_DIR/started-degoog.txt" ] && [ "$(cat "$BACKUP_DIR/started-degoog.txt")" = "1" ]; then
+    STARTED_FLAG=1
+  fi
+
+  if [ "$STARTED_FLAG" -eq 1 ] || { [ -d "$DEGOOG_COMPOSE_DIR" ] && ! existed "pi/degoog"; }; then
+    if [ -d "$DEGOOG_COMPOSE_DIR" ]; then
+      local_rt="none"
+      if command -v docker >/dev/null 2>&1; then
+        if docker info 2>&1 | grep -qi "podman"; then
+          local_rt="podman"
+        else
+          local_rt="docker"
+        fi
+      elif command -v podman >/dev/null 2>&1; then
+        local_rt="podman"
+      fi
+
+      if [ "$local_rt" = "docker" ] && docker compose version >/dev/null 2>&1; then
+        (cd "$DEGOOG_COMPOSE_DIR" && docker compose down -v --remove-orphans) && ok "Stopped local degoog stack (docker compose)" || true
+      elif [ "$local_rt" = "podman" ] && command -v podman-compose >/dev/null 2>&1; then
+        (cd "$DEGOOG_COMPOSE_DIR" && podman-compose down -v) && ok "Stopped local degoog stack (podman-compose)" || true
+      elif [ "$local_rt" = "podman" ] && [ -x "$HOME/.local/bin/podman-compose" ]; then
+        (cd "$DEGOOG_COMPOSE_DIR" && "$HOME/.local/bin/podman-compose" down -v) && ok "Stopped local degoog stack (podman-compose)" || true
+      elif [ "$local_rt" = "podman" ] && podman compose version >/dev/null 2>&1; then
+        (cd "$DEGOOG_COMPOSE_DIR" && podman compose down -v) && ok "Stopped local degoog stack (podman compose)" || true
+      fi
+      if [ "$local_rt" != "none" ]; then
+        for cname in degoog-degoog-1 degoog-postgres-1 degoog-flaresolverr-1 degoog-browserless-1 degoog-camoufox-1 degoog_degoog_1 degoog_postgres_1 degoog_flaresolverr_1 degoog_browserless_1 degoog_camoufox_1; do
+          "$local_rt" rm -f "$cname" >/dev/null 2>&1 || true
+        done
+        "$local_rt" volume rm degoog_postgres-data >/dev/null 2>&1 || true
+        "$local_rt" network rm degoog_degoog-net degoog-net >/dev/null 2>&1 || true
+      fi
+      rm -rf "$DEGOOG_COMPOSE_DIR"
+      ok "Removed $DEGOOG_COMPOSE_DIR"
     fi
-    rm -rf "$DEGOOG_COMPOSE_DIR"
   fi
 fi
 
 info "Restoring backed-up files and directories..."
 restore_item "pi/settings.json" "$PI_AGENT_DIR/settings.json"
+WS_CFG_PATH=""
 if [ -f "$BACKUP_DIR/web-search-cfg-path.txt" ]; then
-  restore_item "pi/web-search.json" "$(cat "$BACKUP_DIR/web-search-cfg-path.txt")"
+  WS_CFG_PATH="$(cat "$BACKUP_DIR/web-search-cfg-path.txt")"
+elif [ -f "$TRACKING_DIR/web-search-cfg-path.txt" ]; then
+  WS_CFG_PATH="$(cat "$TRACKING_DIR/web-search-cfg-path.txt")"
+elif [ -f "$PI_AGENT_DIR/web-search.json" ]; then
+  WS_CFG_PATH="$PI_AGENT_DIR/web-search.json"
 fi
+[ -n "$WS_CFG_PATH" ] && restore_item "pi/web-search.json" "$WS_CFG_PATH"
 restore_item "pi/SYSTEM.md" "$PI_AGENT_DIR/SYSTEM.md"
 restore_item "pi/APPEND_SYSTEM.md" "$PI_AGENT_DIR/APPEND_SYSTEM.md"
 restore_item "pi/AGENTS.md" "$PI_AGENT_DIR/AGENTS.md"
@@ -134,7 +191,36 @@ if existed "pi/degoog"; then
   restore_item "pi/degoog" "$PI_AGENT_DIR/degoog"
 fi
 
-if [ "$REMOVE_SKILLS" -eq 1 ] && [ -f "$BACKUP_DIR/added-skills.json" ]; then
+# Strip delimited pi-stack PATH block if added
+if [ -f "$TRACKING_DIR/shell-rc-path.txt" ] || [ -f "$BACKUP_DIR/shell-rc-path.txt" ]; then
+  SHELL_RC="$(cat "${BACKUP_DIR}/shell-rc-path.txt" 2>/dev/null || cat "${TRACKING_DIR}/shell-rc-path.txt")"
+  if [ -f "$SHELL_RC" ]; then
+    if ! existed "shell/rc" && [ "$REMOVE_EXTRAS" -eq 1 ]; then
+      if grep -q '# >>> pi-stack path >>>' "$SHELL_RC" 2>/dev/null; then
+        node -e '
+          const fs = require("fs");
+          const p = process.argv[1];
+          let s = fs.readFileSync(p, "utf8").replace(/\n?# >>> pi-stack path >>>[\s\S]*?# <<< pi-stack path <<<\n?/g, "\n").trim();
+          if (!s) fs.unlinkSync(p); else fs.writeFileSync(p, s + "\n");
+        ' "$SHELL_RC"
+        ok "Cleaned pi-stack PATH block from $SHELL_RC"
+      fi
+    else
+      node -e '
+        const fs = require("fs");
+        const p = process.argv[1];
+        const orig = fs.readFileSync(p, "utf8");
+        const re = /\n?# >>> pi-stack path >>>[\s\S]*?# <<< pi-stack path <<<\n?/g;
+        if (re.test(orig)) {
+          let s = orig.replace(re, "\n").replace(/\n{3,}/g, "\n\n").replace(/\n+$/, "\n");
+          fs.writeFileSync(p, s);
+        }
+      ' "$SHELL_RC"
+    fi
+  fi
+fi
+
+if [ "$REMOVE_SKILLS" -eq 1 ] && [ -f "$TRACKING_DIR/added-skills.json" ]; then
   info "Removing universal skills newly installed by install.sh..."
   while IFS= read -r skill <&3; do
     [ -z "$skill" ] && continue
@@ -145,16 +231,30 @@ if [ "$REMOVE_SKILLS" -eq 1 ] && [ -f "$BACKUP_DIR/added-skills.json" ]; then
     ok "Removed skill $skill"
   done 3< <(node -e '
     for (const s of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))) console.log(s);
-  ' "$BACKUP_DIR/added-skills.json")
+  ' "$TRACKING_DIR/added-skills.json")
 fi
 
-if [ "$REMOVE_EXTRAS" -eq 1 ] && [ -f "$BACKUP_DIR/added-graphify.txt" ]; then
-  G_INST="$(cat "$BACKUP_DIR/added-graphify.txt")"
-  case "$G_INST" in
-    uv)   uv tool uninstall graphifyy && ok "Uninstalled graphifyy (uv)" || warn "Could not uninstall graphifyy via uv" ;;
-    pipx) pipx uninstall graphifyy && ok "Uninstalled graphifyy (pipx)" || warn "Could not uninstall graphifyy via pipx" ;;
-    pip)  python3 -m pip uninstall -y graphifyy && ok "Uninstalled graphifyy (pip)" || warn "Could not uninstall graphifyy via pip" ;;
+uninstall_py_tool() {
+  local pkg="$1"
+  local inst="$2"
+  case "$inst" in
+    uv)   uv tool uninstall "$pkg" && ok "Uninstalled $pkg (uv)" || warn "Could not uninstall $pkg via uv" ;;
+    pipx) pipx uninstall "$pkg" && ok "Uninstalled $pkg (pipx)" || warn "Could not uninstall $pkg via pipx" ;;
+    pip)  python3 -m pip uninstall -y "$pkg" && ok "Uninstalled $pkg (pip)" || warn "Could not uninstall $pkg via pip" ;;
   esac
+}
+
+if [ "$REMOVE_EXTRAS" -eq 1 ]; then
+  if [ -f "$TRACKING_DIR/added-graphify.txt" ]; then
+    uninstall_py_tool "graphifyy" "$(cat "$TRACKING_DIR/added-graphify.txt")"
+  fi
+  if [ -f "$TRACKING_DIR/added-podman-compose.txt" ]; then
+    uninstall_py_tool "podman-compose" "$(cat "$TRACKING_DIR/added-podman-compose.txt")"
+  fi
+fi
+
+if [ "$USE_LATEST" -eq 0 ] && [ "$REMOVE_PACKAGES" -eq 1 ] && [ "$REMOVE_SKILLS" -eq 1 ] && [ "$REMOVE_EXTRAS" -eq 1 ]; then
+  rm -f "$STATE_FILE" "$BASELINE_PTR"
 fi
 
 echo ""

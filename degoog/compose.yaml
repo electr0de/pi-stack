@@ -7,9 +7,9 @@ services:
     image: ghcr.io/degoog-org/degoog:latest
     restart: unless-stopped
     ports:
-      - "${DEGOOG_HOST_BIND:-127.0.0.1}:4444:4444"
+      - "${DEGOOG_HOST_BIND:-127.0.0.1}:${DEGOOG_HOST_PORT:-4444}:4444"
     volumes:
-      - ./data:/app/data
+      - ./data:/app/data${DEGOOG_DATA_MOUNT_OPTS:-}
     env_file:
       - .env
     environment:

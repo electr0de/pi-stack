@@ -1,11 +1,11 @@
 # Self-Hosted Degoog Stack (Docker / Podman Compose)
 
-This bundle deploys a private, ad-free [degoog](https://degoog.org) metasearch instance with full browser/anti-bot sidecars so Pi's `pi-web-access` (`web_search`) works reliably without third-party search API keys.
+This bundle deploys a private, ad-free [degoog](https://degoog.org) metasearch instance with full browser/anti-bot sidecars so Pi's `pi-web-access` (`web_search`) works reliably and **locally by default** without third-party search API keys.
 
 ## Included Services
 | Service | Image / Build | Purpose |
 |---|---|---|
-| `degoog` | `ghcr.io/degoog-org/degoog:latest` | Metasearch server + `/api/search` & `/api/engines` (port `4444`) |
+| `degoog` | `ghcr.io/degoog-org/degoog:latest` | Metasearch server + `/api/search`, `/api/engines`, `/readyz` (port `4444`) |
 | `postgres` | `postgres:17-alpine` | Persistent engine/settings/stats database |
 | `flaresolverr` | `ghcr.io/flaresolverr/flaresolverr:latest` | Challenge solver sidecar |
 | `browserless` | `ghcr.io/browserless/chromium:latest` | Stealth headless Chromium sidecar |
@@ -13,15 +13,17 @@ This bundle deploys a private, ad-free [degoog](https://degoog.org) metasearch i
 
 ---
 
-## Option 1: Automatic Local Setup (Recommended for Single Machine)
+## Option 1: Automatic Local-First Setup (Default)
 
 From the root of `pi-stack`:
 
 ```bash
-./install.sh --auto-degoog
+./install.sh
+# or non-interactively:
+./install.sh --yes
 ```
 
-This copies the compose bundle to `~/.pi/agent/degoog`, generates randomized `.env` credentials, builds and starts the containers bound to `127.0.0.1:4444`, waits for `/readyz`, and configures `~/.pi/agent/web-search.json` automatically.
+`install.sh` copies this bundle to `~/.pi/agent/degoog`, detects **Docker vs. rootless Podman** (even if `podman-docker` is installed), sets `PUID`/`PGID` and SELinux `:Z` (`DEGOOG_DATA_MOUNT_OPTS=:Z` on SELinux-enforcing hosts like Fedora/Bazzite), generates randomized `.env` credentials, builds `camoufox`, waits for `/readyz` + a live `/api/search` smoke test, and configures `~/.pi/agent/web-search.json`.
 
 ---
 
@@ -34,7 +36,8 @@ This copies the compose bundle to `~/.pi/agent/degoog`, generates randomized `.e
    mkdir -p data
    # Edit .env:
    #   DEGOOG_HOST_BIND=0.0.0.0
-   #   TZ=America/New_York   (or your timezone)
+   #   DEGOOG_DATA_MOUNT_OPTS=:Z    # only if host uses SELinux Enforcing
+   #   TZ=America/New_York          # or your timezone
    #   POSTGRES_PASSWORD=<strong-random-password>
    #   DEGOOG_SETTINGS_PASSWORDS=<at-least-16-char-password>
    ```
@@ -45,7 +48,9 @@ This copies the compose bundle to `~/.pi/agent/degoog`, generates randomized `.e
 4. Verify readiness from your workstation:
    ```bash
    curl -fsS http://<server-ip>:4444/readyz
-   curl -fsS http://<server-ip>:4444/api/engines | head -c 300
+   curl -fsS -X POST http://<server-ip>:4444/api/search \
+     -H 'Content-Type: application/json' \
+     -d '{"query":"test","type":"web","page":1}' | head -c 300
    ```
 5. Point `pi-stack` on any workstation at your server:
    ```bash
@@ -56,7 +61,21 @@ This copies the compose bundle to `~/.pi/agent/degoog`, generates randomized `.e
 
 ---
 
-## Notes
-- **Admin UI settings:** `DEGOOG_AUTH_REQUIRE_LOGIN` is `"false"` so searches (`POST /api/search`) work over your LAN without extra keys, while settings changes require `DEGOOG_SETTINGS_PASSWORDS` (`>= 16` chars). If exposing outside your LAN behind a reverse proxy, use HTTPS and lock down access.
-- **Updating containers:** `docker compose pull && docker compose up -d --build`
-- **Stopping / removing local setup:** `./restore.sh --full` stops and removes `~/.pi/agent/degoog` if `install.sh --auto-degoog` created it.
+## Platform & Troubleshooting Notes
+
+- **Fedora / Bazzite / RHEL (Podman + SELinux):**
+  - Rootless Podman maps UID `0` inside the container to your host user, so `install.sh` sets `PUID=0` and `PGID=0` automatically, plus `DEGOOG_DATA_MOUNT_OPTS=:Z` when `getenforce` is `Enforcing` or `Permissive`.
+  - If `podman compose` fails because `podman-compose` is missing, `install.sh` can install `podman-compose` in userspace via `uv` / `pipx` / `pip --user` (no `sudo` needed on immutable distros), or install it yourself via `uv tool install podman-compose`.
+- **Ubuntu / Debian / Arch (Docker):**
+  - Make sure the Docker daemon is running (`sudo systemctl enable --now docker`) and your user is in the `docker` group (`sudo usermod -aG docker "$USER"`, then re-login).
+- **Port 4444 already in use:**
+  - Set `DEGOOG_HOST_PORT=4445` in `.env` (and update `degoogBaseUrl` in `~/.pi/agent/web-search.json`) or stop whatever process is listening on port `4444`.
+- **Updating containers:**
+  ```bash
+  # Docker:
+  docker compose pull && docker compose up -d --build
+  # Podman:
+  podman-compose pull && podman-compose up -d --build
+  ```
+- **Stopping / removing local setup:**
+  `./restore.sh --full` stops and removes `~/.pi/agent/degoog` (and its containers/volumes) if `install.sh` created it.

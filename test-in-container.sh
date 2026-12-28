@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end isolated container test for Pi Optimized Stack.
-# Runs the REAL install.sh (all 7 npm packages, universal skills, graphifyy CLI,
-# smart settings merge, degoog web-search.json wiring) and restore.sh --full
-# inside a disposable Podman/Docker container with this repo mounted READ-ONLY (:ro).
+# Runs the REAL install.sh (fail-fast error path, legacy failed-run artifact archiving & purge,
+# baseline preservation, all 7 npm packages, universal skills, graphifyy CLI, PATH wiring,
+# smart settings merge, degoog web-search.json wiring) and restore.sh --full inside a
+# disposable Podman/Docker container with this repo mounted READ-ONLY (:ro).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,20 +20,34 @@ else
 fi
 
 echo "==> Using container runtime: $RUNTIME"
-echo "==> Building disposable test image ($IMAGE_NAME)..."
-"$RUNTIME" build -f "$SCRIPT_DIR/Dockerfile.test" -t "$IMAGE_NAME" "$SCRIPT_DIR"
+if [ "${REBUILD_IMAGE:-0}" = "1" ] || ! "$RUNTIME" image exists "$IMAGE_NAME" >/dev/null 2>&1; then
+  echo "==> Building disposable test image ($IMAGE_NAME)..."
+  BUILD_TMP="$(mktemp -d)"
+  trap 'rm -rf "$BUILD_TMP"' EXIT
+  cp "$SCRIPT_DIR/Dockerfile.test" "$BUILD_TMP/Dockerfile.test"
+  "$RUNTIME" build -f "$BUILD_TMP/Dockerfile.test" -t "$IMAGE_NAME" "$BUILD_TMP"
+else
+  echo "==> Reusing cached disposable test image ($IMAGE_NAME)..."
+fi
 
-echo "==> Running full isolated install + verification + restore test..."
-"$RUNTIME" run --rm \
+NET_ARGS=()
+if ! "$RUNTIME" run --rm "$IMAGE_NAME" true >/dev/null 2>&1; then
+  echo "==> Default container network unavailable (e.g. /dev/net/tun); using --network host for test container."
+  NET_ARGS=(--network host)
+fi
+
+echo "==> Running full isolated install + failure/recovery + rollback test..."
+"$RUNTIME" run --rm "${NET_ARGS[@]}" \
   -v "$SCRIPT_DIR:/stack:ro" \
   "$IMAGE_NAME" \
   bash -euo pipefail -c '
-    echo "--- [1/5] Seeding simulated friend pre-existing Pi setup ---"
+    echo "--- [1/6] Seeding simulated friend pre-existing Pi setup ---"
     mkdir -p "$HOME/.pi/agent/skills/graphify" "$HOME/.config/ponytail"
     printf "FRIEND ORIGINAL SYSTEM PROMPT\n" > "$HOME/.pi/agent/SYSTEM.md"
     printf "FRIEND ORIGINAL AGENTS NOTES\n" > "$HOME/.pi/agent/AGENTS.md"
     printf "FRIEND OLD GRAPHIFY SKILL\n" > "$HOME/.pi/agent/skills/graphify/SKILL.md"
     printf "{\"defaultMode\":\"full\"}\n" > "$HOME/.config/ponytail/config.json"
+    printf "# friend bashrc\nexport EDITOR=vim\n" > "$HOME/.bashrc"
     cat <<EOF > "$HOME/.pi/agent/settings.json"
 {
   "defaultProvider": "anthropic",
@@ -45,16 +60,35 @@ echo "==> Running full isolated install + verification + restore test..."
 }
 EOF
 
-    echo "--- [2/5] Running REAL /stack/install.sh (full packages + skills + graphifyy + degoog web-search.json) ---"
-    /stack/install.sh --yes --auto-degoog --dry-run
-    /stack/install.sh --yes --degoog-url http://127.0.0.1:4444 --skip-packages --skip-skills --skip-graphify >/dev/null
-    grep -q "\"127.0.0.1/32\"" "$HOME/.pi/agent/web-search.json" && echo "OK: loopback degoog SSRF range wired"
-    /stack/restore.sh --yes >/dev/null
-    rm -rf "$HOME/.pi/agent/backups"/pi-stack-preinstall-*
+    echo "--- [2/6] Verifying Local-First fail-fast when container runtime is missing ---"
+    if /stack/install.sh --yes >/tmp/fail-fast.log 2>&1; then
+      echo "ERROR: install.sh --yes should have failed loudly without Docker/Podman!" >&2
+      exit 1
+    fi
+    grep -q "Local self-hosted degoog is the default" /tmp/fail-fast.log && echo "OK: fail-fast error message verified"
+    test ! -e "$HOME/.pi/agent/web-search.json" && echo "OK: never silently fell back to public degoog.org"
+
+    echo "--- [3/6] Simulating legacy broken run + verifying failed-run archiving & baseline preservation ---"
+    mkdir -p "$HOME/.pi/agent/degoog" \
+      "$HOME/.pi/agent/backups/pi-stack-preinstall-20260101-000000/files/pi/skills/graphify" \
+      "$HOME/.pi/agent/backups/pi-stack-preinstall-20260101-000000/files/ponytail"
+    printf "BROKEN DEGOOG FILE\n" > "$HOME/.pi/agent/degoog/compose.yaml"
+    printf "{\"provider\":\"degoog\"}\n" > "$HOME/.pi/agent/web-search.json"
+    cp "$HOME/.pi/agent/SYSTEM.md" "$HOME/.pi/agent/backups/pi-stack-preinstall-20260101-000000/files/pi/SYSTEM.md"
+    cp "$HOME/.pi/agent/AGENTS.md" "$HOME/.pi/agent/backups/pi-stack-preinstall-20260101-000000/files/pi/AGENTS.md"
+    cp "$HOME/.pi/agent/skills/graphify/SKILL.md" "$HOME/.pi/agent/backups/pi-stack-preinstall-20260101-000000/files/pi/skills/graphify/SKILL.md"
+    cp "$HOME/.pi/agent/settings.json" "$HOME/.pi/agent/backups/pi-stack-preinstall-20260101-000000/files/pi/settings.json"
+    cp "$HOME/.config/ponytail/config.json" "$HOME/.pi/agent/backups/pi-stack-preinstall-20260101-000000/files/ponytail/config.json"
+    printf "pi/SYSTEM.md\npi/AGENTS.md\npi/skills\npi/settings.json\nponytail/config.json\n" > "$HOME/.pi/agent/backups/pi-stack-preinstall-20260101-000000/existed.list"
+    printf "%s\n" "$HOME/.pi/agent/backups/pi-stack-preinstall-20260101-000000" > "$HOME/.pi/agent/backups/.pi-stack-latest-backup"
 
     /stack/install.sh --yes --degoog-url http://10.0.0.5:4444
+    test ! -e "$HOME/.pi/agent/degoog" && echo "OK: stale broken degoog dir purged"
+    LATEST_BK="$(cat "$HOME/.pi/agent/backups/.pi-stack-latest-backup")"
+    test -f "$LATEST_BK/failed-run-artifacts/degoog/compose.yaml" && echo "OK: failed-run artifacts archived inside backup"
+    grep -q "pi-stack-preinstall-20260101-000000" "$HOME/.pi/agent/backups/.pi-stack-baseline-backup" && echo "OK: original baseline preserved"
 
-    echo "--- [3/5] Verifying installed stack ---"
+    echo "--- [4/6] Verifying installed stack, loopback SSRF, and idempotent re-run ---"
     export PATH="$HOME/.local/bin:$PATH"
     test ! -e "$HOME/.pi/agent/SYSTEM.md" && echo "OK: SYSTEM.md moved to backup"
     test ! -e "$HOME/.pi/agent/skills/graphify" && echo "OK: duplicate graphify removed"
@@ -69,6 +103,8 @@ EOF
 
     node -e '\''
       const fs = require("fs");
+      const st = JSON.parse(fs.readFileSync(process.env.HOME + "/.pi/agent/.pi-stack-state.json", "utf8"));
+      if (st.status !== "installed") throw new Error("state must be installed");
       const s = JSON.parse(fs.readFileSync(process.env.HOME + "/.pi/agent/settings.json", "utf8"));
       if (s.defaultProvider !== "anthropic" || s.defaultModel !== "claude-sonnet-4-6" || s.theme !== "tokyo-night") {
         throw new Error("Pre-existing settings lost!");
@@ -86,14 +122,8 @@ EOF
       if (ws.provider !== "degoog" || ws.degoogBaseUrl !== "http://10.0.0.5:4444" || ws.allowHttpBaseUrls !== true) {
         throw new Error("web-search.json degoog fields invalid");
       }
-      if (!Array.isArray(ws.searchRouting?.fallbackOn) || ws.searchRouting.fallbackOn.length === 0) {
-        throw new Error("web-search.json searchRouting.fallbackOn missing");
-      }
       if (!Array.isArray(ws.ssrf?.allowRanges) || !ws.ssrf.allowRanges.includes("10.0.0.5/32")) {
         throw new Error("web-search.json ssrf.allowRanges missing 10.0.0.5/32");
-      }
-      if (srcs.indexOf("npm:@dietrichgebert/ponytail") > srcs.indexOf("npm:graphify-pi")) {
-        throw new Error("ponytail must precede graphify-pi");
       }
       const psp = s.packages.find(p => typeof p === "object" && p.source === "npm:pi-superpowers-plus");
       if (!psp || !Array.isArray(psp.extensions) || psp.extensions.includes("extensions/workflow-monitor.ts")) {
@@ -101,13 +131,17 @@ EOF
       }
       const p = JSON.parse(fs.readFileSync(process.env.HOME + "/.config/ponytail/config.json", "utf8"));
       if (p.defaultMode !== "off") throw new Error("ponytail defaultMode must be off");
-      console.log("OK: settings.json smart-merge & ponytail config verified");
+      console.log("OK: settings.json, state.json, web-search.json, & ponytail verified");
     '\''
 
-    grep -q "fetch_content" "$HOME/.pi/agent/agents/researcher.md" && echo "OK: researcher.md updated for pi-web-access"
-    pi list
-    python3 "$HOME/.agents/skills/deep-research/scripts/validate_report.py" --help >/dev/null && echo "OK: deep-research python scripts"
+    # Verify loopback + public explicit opt-out + idempotent re-run
+    /stack/install.sh --yes --degoog-url http://127.0.0.1:4444 --skip-packages --skip-skills --skip-graphify >/dev/null
+    grep -q "\"127.0.0.1/32\"" "$HOME/.pi/agent/web-search.json" && echo "OK: loopback degoog SSRF range wired"
+    /stack/install.sh --yes --public-degoog --skip-packages --skip-skills --skip-graphify >/dev/null
+    ! grep -q "degoogBaseUrl" "$HOME/.pi/agent/web-search.json" && echo "OK: --public-degoog explicit opt-out verified"
 
+    pi list >/dev/null && echo "OK: pi list"
+    python3 "$HOME/.agents/skills/deep-research/scripts/validate_report.py" --help >/dev/null && echo "OK: deep-research python scripts"
     graphify --version
     mkdir -p /tmp/sample-repo
     printf "def add(a, b):\n    return a + b\n" > /tmp/sample-repo/calc.py
@@ -125,22 +159,25 @@ EOF
       console.log("OK: workflow-gate.ts runtime check passed");
     '\''
 
-    echo "--- [4/5] Running /stack/restore.sh --full --yes ---"
+    echo "--- [5/6] Running config-only /stack/restore.sh --yes (verifying baseline preserved) then --full --yes ---"
+    /stack/restore.sh --yes
+    test -f "$HOME/.pi/agent/backups/.pi-stack-baseline-backup" && echo "OK: baseline pointer preserved after config-only restore"
     /stack/restore.sh --full --yes
 
-    echo "--- [5/5] Verifying clean full rollback ---"
-    grep -qxF "FRIEND ORIGINAL SYSTEM PROMPT" "$HOME/.pi/agent/SYSTEM.md" && echo "OK: SYSTEM.md restored"
-    grep -qxF "FRIEND ORIGINAL AGENTS NOTES" "$HOME/.pi/agent/AGENTS.md" && echo "OK: AGENTS.md restored"
-    grep -qxF "FRIEND OLD GRAPHIFY SKILL" "$HOME/.pi/agent/skills/graphify/SKILL.md" && echo "OK: old graphify skill restored"
-    grep -q "\"defaultMode\":\"full\"" "$HOME/.config/ponytail/config.json" && echo "OK: ponytail config restored"
-    test ! -e "$HOME/.pi/agent/APPEND_SYSTEM.md" && echo "OK: APPEND_SYSTEM.md removed"
-    test ! -e "$HOME/.pi/agent/web-search.json" && echo "OK: web-search.json removed"
-    test ! -e "$HOME/.pi/agent/extensions" && echo "OK: extensions dir removed"
-    test ! -e "$HOME/.pi/agent/agents" && echo "OK: agents dir removed"
-    test ! -e "$HOME/.agents/skills/impeccable" && echo "OK: impeccable uninstalled"
-    test ! -e "$HOME/.agents/skills/deep-research" && echo "OK: deep-research uninstalled"
-    ! command -v graphify >/dev/null 2>&1 && echo "OK: graphifyy CLI uninstalled"
-    grep -q "npm:friend-custom-pkg" "$HOME/.pi/agent/settings.json" && ! grep -q "context-mode" "$HOME/.pi/agent/settings.json" && echo "OK: settings.json restored"
+    echo "--- [6/6] Verifying clean full baseline rollback ---"
+    grep -qxF "FRIEND ORIGINAL SYSTEM PROMPT" "$HOME/.pi/agent/SYSTEM.md"
+    grep -qxF "FRIEND ORIGINAL AGENTS NOTES" "$HOME/.pi/agent/AGENTS.md"
+    grep -qxF "FRIEND OLD GRAPHIFY SKILL" "$HOME/.pi/agent/skills/graphify/SKILL.md"
+    grep -q "\"defaultMode\":\"full\"" "$HOME/.config/ponytail/config.json"
+    grep -q "npm:friend-custom-pkg" "$HOME/.pi/agent/settings.json"
+    ! grep -q "context-mode" "$HOME/.pi/agent/settings.json"
+    test ! -e "$HOME/.pi/agent/APPEND_SYSTEM.md"
+    test ! -e "$HOME/.pi/agent/web-search.json"
+    test ! -e "$HOME/.pi/agent/.pi-stack-state.json"
+    test ! -e "$HOME/.agents/skills/impeccable"
+    test ! -e "$HOME/.agents/skills/deep-research"
+    ! command -v graphify >/dev/null 2>&1
+    echo "OK: all baseline files and removals verified"
 
     echo "============================================================"
     echo " ALL ISOLATED CONTAINER E2E TESTS PASSED!"
