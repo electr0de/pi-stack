@@ -1364,6 +1364,28 @@ export class WorkflowGate {
     return this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending";
   }
 
+  private approvalBlockReason(attemptedTool: string): string {
+    if (this.state.artifacts.plan) {
+      return (
+        `⚠️ WORKFLOW GATE [AWAITING PLAN APPROVAL]: Blocked \`${attemptedTool}\` because your implementation plan (\`${this.state.artifacts.plan}\`) has NOT been approved by the user yet. ` +
+        "ALL code/config writes (write, edit, bash, ctx_execute) and mutating subagents are locked — DO NOT retry with another tool. " +
+        "Summarize the plan briefly and END YOUR TURN immediately so the user can review it and choose Subagent-Driven vs. Direct execution."
+      );
+    }
+    if (this.state.artifacts.brainstorm) {
+      return (
+        `⚠️ WORKFLOW GATE [AWAITING PLAN]: Blocked \`${attemptedTool}\` because design (\`${this.state.artifacts.brainstorm}\`) is saved, but no approved implementation plan exists yet. ` +
+        "ALL code/config writes (write, edit, bash, ctx_execute) are locked — DO NOT retry with another tool. " +
+        "Write `docs/plans/<date>-<topic>-plan.md` or END YOUR TURN immediately so the user can review the design and choose the next step."
+      );
+    }
+    return (
+      `⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Blocked \`${attemptedTool}\` because brainstorming is active and no design/plan has been approved yet. ` +
+      "ALL code/config writes (write, edit, bash, ctx_execute) are locked — DO NOT retry with another tool. " +
+      "Ask clarifying questions via `ask_user` or present 2–3 approaches with trade-offs and END YOUR TURN to wait for the user's approval."
+    );
+  }
+
   private needsInitialDecision(): boolean {
     if (this.state.trivialBypass) return false;
     return !this.state.triage;
@@ -1431,9 +1453,7 @@ export class WorkflowGate {
       if (this.isAwaitingApproval()) {
         return {
           gate: "approval",
-          reason:
-            "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Brainstorming/planning is active, so code, config, and test edits are locked until the user replies to approve your approach. " +
-            "STOP editing files now — present 2–3 concrete approaches with trade-offs (preferring small battle-tested libraries for parsers/evaluators/crypto/ML), your recommendation, and any clarifying questions, then wait for the user's reply.",
+          reason: this.approvalBlockReason(toolName),
         };
       }
 
@@ -1485,9 +1505,7 @@ export class WorkflowGate {
       if (this.isAwaitingApproval() && isRepoFileWriteBash(command)) {
         return {
           gate: "approval",
-          reason:
-            "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Writing repo files via bash is also locked until the user replies to approve your brainstorm approach. " +
-            "Present your approaches with trade-offs and wait for the user's reply.",
+          reason: this.approvalBlockReason("bash"),
         };
       }
       const gateAction = detectGitGateAction(command);
@@ -1529,9 +1547,7 @@ export class WorkflowGate {
         if (this.isAwaitingApproval()) {
           return {
             gate: "approval",
-            reason:
-              "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Writing repo files via ctx_execute is locked until the user replies to approve your brainstorm approach. " +
-              "Present your 2–3 approaches with trade-offs and wait for the user's reply.",
+            reason: this.approvalBlockReason(toolName),
           };
         }
         if (this.needsInitialDecision()) {
@@ -1562,9 +1578,7 @@ export class WorkflowGate {
         if (this.isAwaitingApproval()) {
           return {
             gate: "approval",
-            reason:
-              `⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Dispatching mutating subagent (${mutating.join(", ")}) is locked until the user replies to approve your brainstorm approach. ` +
-              "Present your 2–3 approaches with trade-offs and wait for the user's reply.",
+            reason: this.approvalBlockReason(`subagent(${mutating.join(", ")})`),
           };
         }
         if (this.needsInitialDecision()) {
@@ -2523,9 +2537,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         if (this.isAwaitingApproval()) {
           return {
             gate: "approval",
-            reason:
-              "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Writing repo files via ctx_execute is locked until the user replies to approve your brainstorm approach. " +
-              "Present your 2–3 approaches with trade-offs and wait for the user's reply.",
+            reason: this.approvalBlockReason(toolName),
           };
         }
         if (this.needsInitialDecision()) {
