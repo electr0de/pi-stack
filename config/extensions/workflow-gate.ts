@@ -57,6 +57,10 @@ export interface WorkflowGateState {
   tddWarned: boolean;
   branchWarned: boolean;
   brainstormApproved: boolean;
+  planApproved: boolean;
+  lastTestFailed: boolean;
+  designPrompted?: boolean;
+  planPrompted?: boolean;
   trivialBypass?: boolean;
   planTotalTasks: number;
   planCompletedIndices: number[];
@@ -180,6 +184,10 @@ export function createInitialState(): WorkflowGateState {
     tddWarned: false,
     branchWarned: false,
     brainstormApproved: false,
+    planApproved: false,
+    lastTestFailed: false,
+    designPrompted: false,
+    planPrompted: false,
     trivialBypass: false,
     planTotalTasks: 0,
     planCompletedIndices: [],
@@ -258,6 +266,10 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
   boolField("tddWarned");
   boolField("branchWarned");
   boolField("brainstormApproved");
+  boolField("planApproved");
+  boolField("lastTestFailed");
+  boolField("designPrompted");
+  boolField("planPrompted");
   boolField("trivialBypass");
 
   if (
@@ -265,6 +277,9 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
     (base.codeEdited || base.phases.execute !== "pending" || base.phases.plan !== "pending")
   ) {
     base.brainstormApproved = true;
+  }
+  if (typeof obj.planApproved !== "boolean") {
+    base.planApproved = base.codeEdited || base.phases.execute !== "pending" || base.brainstormApproved;
   }
 
   if (typeof obj.planTotalTasks === "number" && Number.isInteger(obj.planTotalTasks) && obj.planTotalTasks >= 0) {
@@ -925,14 +940,11 @@ export class WorkflowGate {
       judgeReason: meta?.judgeReason,
     };
 
-    if (effective.needsBrowserVerify) {
-      this.state.uiEdited = true;
-    }
-
     if (effective.needsBrainstorm) {
       this.advanceForward("brainstorm", false);
     } else if (!this.isAwaitingApproval()) {
       this.state.brainstormApproved = true;
+      this.state.planApproved = true;
       if (effective.kind === "bugfix") {
         this.advanceForward("brainstorm", true);
       } else if (effective.kind === "trivial_fix" || effective.kind === "chore_config") {
@@ -1009,20 +1021,41 @@ export class WorkflowGate {
 
   onInput(text: string): boolean {
     let changed = false;
-    if (
-      !this.state.brainstormApproved &&
-      (this.state.phases.brainstorm !== "pending" ||
-        this.state.phases.plan !== "pending" ||
-        this.state.triage?.needsBrainstorm === true)
-    ) {
+    const lower = text.trim().toLowerCase();
+    const skill = parseSkillFromText(text);
+
+    // Explicit execution / skip-plan signals unlock coding immediately
+    const explicitSkipPlan =
+      skill === "executing-plans" ||
+      skill === "subagent-driven-development" ||
+      /\b(?:skip\s+plan|start\s+coding|code\s+now|just\s+build)\b/i.test(lower);
+
+    if (explicitSkipPlan && !this.state.planApproved) {
       this.state.brainstormApproved = true;
-      if (this.state.phases.brainstorm === "active") {
-        this.state.phases.brainstorm = "complete";
+      this.state.planApproved = true;
+      if (this.state.phases.brainstorm === "active") this.state.phases.brainstorm = "complete";
+      if (this.state.phases.plan === "active") this.state.phases.plan = "complete";
+      changed = true;
+    } else if (this.state.artifacts.plan && !this.state.planApproved && lower.length > 0) {
+      // Plan doc already exists: user's reply approves execution unless they ask to revise
+      const wantsRevise = /\b(?:revise|change|adjust|wait|hold|don'?t\s+code|redo)\b/i.test(lower);
+      if (!wantsRevise) {
+        this.state.brainstormApproved = true;
+        this.state.planApproved = true;
+        if (this.state.phases.plan === "active") this.state.phases.plan = "complete";
+        changed = true;
       }
+    } else if (
+      !this.state.brainstormApproved &&
+      (this.state.phases.brainstorm !== "pending" || this.state.triage?.needsBrainstorm === true) &&
+      lower.length > 0
+    ) {
+      // Brainstorm reply: mark brainstorm dialogue active/progressing, but keep planApproved=false
+      // so design & implementation plan docs are written and approved before code edits!
+      this.state.brainstormApproved = true;
       changed = true;
     }
 
-    const skill = parseSkillFromText(text);
     if (!skill) return changed;
     if (skill === "security-review") {
       this.state.lastReviewSource = "/security-review";
@@ -1032,6 +1065,7 @@ export class WorkflowGate {
     if (!phase) return changed;
     if (skill === "systematic-debugging" && this.state.phases.brainstorm === "pending") {
       this.state.brainstormApproved = true;
+      this.state.planApproved = true;
     }
     return this.advanceForward(phase, false) || changed;
   }
@@ -1043,6 +1077,7 @@ export class WorkflowGate {
     if (!phase) return false;
     if (skill === "systematic-debugging" && this.state.phases.brainstorm === "pending") {
       this.state.brainstormApproved = true;
+      this.state.planApproved = true;
     }
     return this.advanceForward(phase, false);
   }
@@ -1060,11 +1095,13 @@ export class WorkflowGate {
 
     if (/^docs\/plans\/.+-design\.md$/i.test(rel)) {
       this.state.artifacts.brainstorm = rel;
+      this.state.designPrompted = false;
       this.advanceForward("brainstorm", true);
       return { changed: true, warnings };
     }
-    if (/^docs\/plans\/.+-(?:implementation|plan)\.md$/i.test(rel)) {
+    if (/^docs\/plans\/.+\.md$/i.test(rel)) {
       this.state.artifacts.plan = rel;
+      this.state.planPrompted = false;
       this.advanceForward("plan", true);
       return { changed: true, warnings };
     }
@@ -1101,9 +1138,6 @@ export class WorkflowGate {
       this.state.browserVerified = false;
     } else if (learnedNonUi.includes(rel)) {
       // Explicitly verified non-browser file (e.g., email template / API route)
-    } else if (this.state.triage?.needsBrowserVerify === true) {
-      this.state.uiEdited = true;
-      this.state.browserVerified = false;
     } else if (isUiFile(rel, Boolean(opts?.hasNextOrNuxt))) {
       if (this.state.triage && this.state.triage.needsBrowserVerify === false) {
         // Model said no browser verify, yet edited a markup/UI-looking file -> inspect via Tier-2 Decision Judge!
@@ -1209,6 +1243,7 @@ export class WorkflowGate {
     this.state.testRunSeen = true;
     this.state.lastTestCommand = sanitizeCommandSummary(command);
     this.state.verified = true;
+    this.state.lastTestFailed = false;
     this.advanceForward("verify", true);
     return { changed: true, warnings: this.buildPostVerifyNudges() };
   }
@@ -1236,10 +1271,12 @@ export class WorkflowGate {
       );
       if (passed) {
         this.state.verified = true;
+        this.state.lastTestFailed = false;
         this.advanceForward("verify", true);
         warnings.push(...this.buildPostVerifyNudges());
       } else {
         this.state.verified = false;
+        this.state.lastTestFailed = true;
         this.state.redRunObserved = true;
         if (this.state.phases.verify === "complete") {
           this.state.phases.verify = "active";
@@ -1312,7 +1349,7 @@ export class WorkflowGate {
   }
 
   private isAwaitingApproval(): boolean {
-    if (this.state.trivialBypass || this.state.brainstormApproved) return false;
+    if (this.state.trivialBypass || this.state.planApproved) return false;
     if (this.state.triage?.needsBrainstorm === true) return true;
     return this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending";
   }
@@ -1451,12 +1488,17 @@ export class WorkflowGate {
           reason: `⚠️ WORKFLOW GATE [VERIFY REQUIRED]: Blocked \`${gateAction}\` with unverified code edits. Run your test/verification command via native bash and observe 0 failures first.`,
         };
       }
-      const needsUi = this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
+      // Only block `commit` for UI verify when an actual UI file has been edited (allows backend TDD commits first!).
+      // For push/merge/pr, also enforce if triage declared needsBrowserVerify.
+      const needsUiForAction =
+        gateAction === "commit"
+          ? this.state.uiEdited
+          : this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
       const chromeAvailable = opts?.chromeAvailable !== false;
       if (
         (gateAction === "commit" || gateAction === "merge" || gateAction === "push" || gateAction === "pr") &&
         this.state.codeEdited &&
-        needsUi &&
+        needsUiForAction &&
         chromeAvailable &&
         !this.state.browserVerified
       ) {
@@ -1610,25 +1652,112 @@ export class WorkflowGate {
   }
 }
 
-export function formatPhaseStrip(state: WorkflowGateState): string {
-  const parts = PHASES.map((phase) => {
-    const st = state.phases[phase];
-    if (st === "complete") return `✓${phase}`;
-    if (st === "active") return `[${phase}]`;
-    return phase;
-  });
-  const prefix = state.triage ? `${state.triage.kind} · ` : "";
-  const flags: string[] = [];
-  if (state.codeEdited) {
-    flags.push(state.verified ? "tests:✓" : "tests:pending");
-    const reviewNeeded = state.triage ? state.triage.needsRedTeam : true;
-    if (reviewNeeded) flags.push(state.reviewed ? "review:✓" : "review:pending");
-    if (state.uiEdited || state.triage?.needsBrowserVerify) {
-      flags.push(state.browserVerified ? "ui:✓" : "ui:pending");
+export interface PiThemeLike {
+  fg: (color: string, text: string) => string;
+  bold: (text: string) => string;
+}
+
+export function detectChromeAvailability(): { usable: boolean; reason?: string } {
+  if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+    return { usable: false, reason: "headless Linux (no DISPLAY/WAYLAND_DISPLAY — run 'xvfb-run -a pi' for Chrome tools)" };
+  }
+  if (process.platform === "darwin") {
+    const macChrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+    if (fs.existsSync(macChrome)) return { usable: true };
+    return { usable: false, reason: "Google Chrome.app not found (pi-chrome-dev-tools requires channel: chrome)" };
+  }
+  if (process.platform === "linux") {
+    const chromeBins = [
+      "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-stable",
+      "/opt/google/chrome/chrome",
+      "/usr/local/bin/google-chrome",
+    ];
+    for (const p of chromeBins) {
+      if (fs.existsSync(p)) return { usable: true };
+    }
+    try {
+      execSync("command -v google-chrome || command -v google-chrome-stable", {
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 1000,
+      });
+      return { usable: true };
+    } catch {
+      return { usable: false, reason: "Google Chrome not found (pi-chrome-dev-tools requires google-chrome, not chromium)" };
     }
   }
-  const suffix = flags.length > 0 ? ` · ${flags.join(" ")}` : "";
-  return `${prefix}${parts.join(" → ")}${suffix}`;
+  return { usable: true };
+}
+
+export function formatPhaseStrip(state: WorkflowGateState, theme?: PiThemeLike): string {
+  const fg = (color: string, text: string) => (theme?.fg ? theme.fg(color, text) : text);
+  const bold = (text: string) => (theme?.bold ? theme.bold(text) : text);
+  const arrow = fg("dim", " → ");
+  const sep = fg("dim", " · ");
+
+  const parts = PHASES.map((phase) => {
+    const st = state.phases[phase];
+    if (st === "complete") return fg("success", `✓${phase}`);
+    if (st === "active") return fg("accent", bold(`[${phase}]`));
+    return fg("dim", phase);
+  });
+
+  const prefix = state.triage ? `${fg("accent", "pi-stack")}${sep}${fg("muted", state.triage.kind)}${sep}` : `${fg("accent", "pi-stack")}${sep}`;
+  const flags: string[] = [];
+
+  if (!state.trivialBypass && !state.planApproved && (state.triage?.needsBrainstorm || state.phases.brainstorm !== "pending" || state.phases.plan !== "pending")) {
+    flags.push(fg("warning", state.artifacts.plan ? "awaiting:plan-approval" : "awaiting:design"));
+  }
+
+  if (state.codeEdited) {
+    if (state.verified) {
+      flags.push(fg("success", "tests:✓"));
+    } else if (state.lastTestFailed) {
+      flags.push(fg("error", bold("tests:FAIL")));
+    } else {
+      flags.push(fg("warning", "tests:pending"));
+    }
+    const reviewNeeded = state.triage ? state.triage.needsRedTeam : true;
+    if (reviewNeeded) {
+      flags.push(state.reviewed ? fg("success", "review:✓") : fg("warning", "review:pending"));
+    }
+    if (state.uiEdited) {
+      flags.push(state.browserVerified ? fg("success", "ui:✓") : fg("warning", "ui:pending"));
+    }
+  }
+  const suffix = flags.length > 0 ? `${sep}${flags.join(" ")}` : "";
+  return `${prefix}${parts.join(arrow)}${suffix}`;
+}
+
+export function formatStartupStatus(config: DecisionJudgeConfig, ctx?: any): string {
+  const theme: PiThemeLike | undefined = ctx?.ui?.theme;
+  const fg = (color: string, text: string) => (theme?.fg ? theme.fg(color, text) : text);
+  const bold = (text: string) => (theme?.bold ? theme.bold(text) : text);
+  const sep = fg("dim", " · ");
+  const brand = fg("accent", bold("pi-stack"));
+
+  if (config.criticMode === "off") {
+    return `${brand}${sep}${fg("dim", "critic: off")}`;
+  }
+
+  let resolvedLabel = config.criticModel;
+  const directKey = getDirectOpenRouterKey(config);
+  const candidates = resolveCriticCandidates(ctx?.modelRegistry, ctx?.model, config);
+  if (config.criticModel === "auto-free") {
+    const hasOr = Boolean(directKey) || candidates.some((m: any) => m.provider === "openrouter");
+    if (hasOr) {
+      resolvedLabel = "openrouter/free";
+    } else if (ctx?.model?.provider && ctx?.model?.id) {
+      resolvedLabel = `${ctx.model.provider}/${ctx.model.id}`;
+    } else {
+      resolvedLabel = "active model";
+    }
+  } else if (config.criticModel === "active") {
+    resolvedLabel =
+      ctx?.model?.provider && ctx?.model?.id ? `${ctx.model.provider}/${ctx.model.id}` : "active model";
+  }
+
+  return `${brand}${sep}${fg("success", `critic: ${resolvedLabel}`)} ${fg("dim", `(${config.criticMode})`)}`;
 }
 
 function getCurrentGitBranch(cwd: string): string | null {
@@ -1807,6 +1936,30 @@ const DECISION_PARAMS: any = {
   ],
 };
 
+const ASK_USER_PARAMS: any = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    question: {
+      type: "string",
+      description: "One concise, clear question to ask the user.",
+    },
+    options: {
+      type: "array",
+      items: { type: "string" },
+      minItems: 2,
+      maxItems: 6,
+      description:
+        "2–6 concrete choices. Put the recommended option first and suffix it with '(Recommended)'.",
+    },
+    allowCustom: {
+      type: "boolean",
+      description: "Allow the user to type a custom answer (default true).",
+    },
+  },
+  required: ["question", "options"],
+};
+
 export default function workflowGateExtension(pi: ExtensionAPI) {
   // Subagents (implementer, worker, red-team, etc.) stand down from the orchestrator's lifecycle
   // and must never be deadlocked by workflow gates or clobber orchestrator state.
@@ -1821,17 +1974,19 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
   let gate = new WorkflowGate();
   let initialTaskPrompt = "";
   let lastUserPrompt = "";
+  const chromeEnv = detectChromeAvailability();
 
   const hasChromeToolsInstalled = () =>
-    pi.getAllTools().some((t) => t.name.startsWith("chrome_"));
+    chromeEnv.usable && pi.getAllTools().some((t) => t.name.startsWith("chrome_"));
 
   const syncUi = (ctx: any) => {
     if (!ctx?.ui?.setStatus) return;
+    const theme: PiThemeLike | undefined = ctx?.ui?.theme;
     if (!gate.isActive()) {
-      ctx.ui.setStatus("workflow-gate", undefined);
+      ctx.ui.setStatus("workflow-gate", formatStartupStatus(judgeConfig, ctx));
       return;
     }
-    ctx.ui.setStatus("workflow-gate", formatPhaseStrip(gate.state));
+    ctx.ui.setStatus("workflow-gate", formatPhaseStrip(gate.state, theme));
   };
 
   const persistAndSync = (ctx: any) => {
@@ -1851,7 +2006,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           ((ctx as any).sessionManager.getEntries() || []).length > 0);
       if (hasPriorEntries) {
         gate = new WorkflowGate(loadState(cwd));
-        if (gate.state.triage?.needsBrowserVerify) {
+        if (gate.state.triage?.needsBrowserVerify && hasChromeToolsInstalled()) {
           queueMicrotask(() => activateChromeToolsOnce(pi, ctx));
         }
       } else {
@@ -1992,13 +2147,16 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         };
       }
 
-      // Cache-Pinned Browser Tools: activate ONCE at Turn-1 triage for UI tasks so tool schema
-      // stays 100% stable across Recon, Brainstorm, Implement, Verify, and Fix (~95-99% cache hits!)
+      // Cache-Pinned Browser Tools: activate ONCE at Turn-1 triage for UI tasks (only if Chrome + display usable)
       let chromeInfo = "";
       if (decision.needsBrowserVerify) {
-        const { total } = activateChromeToolsOnce(pi, ctx);
-        if (total > 0) {
-          chromeInfo = `Browser tools pinned ON (${total} chrome_* tools active for this UI session — do NOT unload mid-session so prompt cache stays warm).`;
+        if (!chromeEnv.usable) {
+          chromeInfo = `Browser verification skipped automatically (${chromeEnv.reason || "Chrome unavailable on this environment"}).`;
+        } else {
+          const { total } = activateChromeToolsOnce(pi, ctx);
+          if (total > 0) {
+            chromeInfo = `Browser tools pinned ON (${total} chrome_* tools active for this UI session — do NOT unload mid-session so prompt cache stays warm).`;
+          }
         }
       }
 
@@ -2037,6 +2195,131 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     },
   });
 
+  pi.registerTool({
+    name: "ask_user",
+    label: "Ask User",
+    description:
+      "Ask the user ONE concise multiple-choice question interactively in the TUI (with a '(Recommended)' option first and optional custom input). Use this step-by-step during brainstorming instead of dumping many questions in plain text.",
+    promptSnippet:
+      "Ask the user one interactive multiple-choice question at a time during brainstorming/planning",
+    promptGuidelines: [
+      "During brainstorming, ask clarifying or approach questions one at a time via ask_user({ question, options }) with your recommended choice first, rather than dumping a long numbered list in plain text.",
+    ],
+    parameters: ASK_USER_PARAMS,
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const question = String(params.question || "").trim();
+      const rawOptions = Array.isArray(params.options)
+        ? params.options.map((x: unknown) => String(x || "").trim()).filter(Boolean)
+        : [];
+      const allowCustom = params.allowCustom !== false;
+
+      if (!question || rawOptions.length < 2) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "ask_user requires a non-empty question and at least 2 options." }],
+        };
+      }
+
+      if (!ctx?.hasUI || typeof ctx?.ui?.select !== "function") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Interactive UI is unavailable in this session. Ask the user this question concisely in plain text and wait for their reply:\n${question}\nOptions: ${rawOptions.join(" | ")}`,
+            },
+          ],
+          details: { interactive: false },
+        };
+      }
+
+      const CUSTOM_LABEL = "Other (type custom answer)";
+      const choices = allowCustom ? [...rawOptions, CUSTOM_LABEL] : rawOptions;
+      const picked = await ctx.ui.select(question, choices);
+      if (picked === undefined || picked === null) {
+        return {
+          content: [{ type: "text", text: "User dismissed the question without selecting an option." }],
+          details: { dismissed: true },
+        };
+      }
+
+      let answer = String(picked);
+      if (picked === CUSTOM_LABEL && typeof ctx?.ui?.input === "function") {
+        const typed = await ctx.ui.input(question, "");
+        answer = String(typed ?? "").trim() || "(no custom answer entered)";
+      }
+
+      return {
+        content: [{ type: "text", text: `User selected: ${answer}` }],
+        details: { question, answer },
+      };
+    },
+  });
+
+  // Two-stage Design & Plan approval handoff menus at natural turn boundaries
+  pi.on("agent_end", async (_event, ctx) => {
+    if (!ctx?.hasUI || typeof ctx?.ui?.select !== "function") return;
+    if (gate.state.trivialBypass || gate.state.planApproved) return;
+
+    // Stage 2: Implementation plan saved -> ask how to execute (Subagent-Driven vs Direct vs Revise)
+    if (gate.state.artifacts.plan && !gate.state.planPrompted) {
+      gate.state.planPrompted = true;
+      persistAndSync(ctx);
+      const subagentOpt = "Subagent-Driven — fresh subagent per task + review (Recommended)";
+      const directOpt = "Execute directly in this session";
+      const reviseOpt = "Revise plan first";
+      const picked = await ctx.ui.select(
+        `Plan saved (${gate.state.artifacts.plan}) — How should we execute?`,
+        [subagentOpt, directOpt, reviseOpt],
+      );
+      if (picked === subagentOpt) {
+        gate.state.brainstormApproved = true;
+        gate.state.planApproved = true;
+        gate.advanceForward("execute", false);
+        persistAndSync(ctx);
+        ctx.ui.setEditorText?.("/skill:subagent-driven-development");
+        ctx.ui.notify?.("Plan approved! Press Enter to start subagent-driven execution.", "info");
+      } else if (picked === directOpt) {
+        gate.state.brainstormApproved = true;
+        gate.state.planApproved = true;
+        gate.advanceForward("execute", false);
+        persistAndSync(ctx);
+        ctx.ui.setEditorText?.("/skill:executing-plans");
+        ctx.ui.notify?.("Plan approved! Press Enter to execute the plan in this session.", "info");
+      } else if (picked === reviseOpt) {
+        ctx.ui.notify?.("Code edits remain locked while you revise the plan.", "info");
+      }
+      return;
+    }
+
+    // Stage 1: Design doc saved -> ask whether to write implementation plan, revise, or skip to coding
+    if (gate.state.artifacts.brainstorm && !gate.state.artifacts.plan && !gate.state.designPrompted) {
+      gate.state.designPrompted = true;
+      persistAndSync(ctx);
+      const planOpt = "Write implementation plan (/skill:writing-plans) (Recommended)";
+      const reviseOpt = "Revise design first";
+      const skipOpt = "Skip plan & start coding now";
+      const picked = await ctx.ui.select(
+        `Design saved (${gate.state.artifacts.brainstorm}) — What next?`,
+        [planOpt, reviseOpt, skipOpt],
+      );
+      if (picked === planOpt) {
+        gate.state.brainstormApproved = true;
+        gate.advanceForward("plan", false);
+        persistAndSync(ctx);
+        ctx.ui.setEditorText?.("/skill:writing-plans");
+        ctx.ui.notify?.("Design approved! Press Enter to write the implementation plan.", "info");
+      } else if (picked === skipOpt) {
+        gate.state.brainstormApproved = true;
+        gate.state.planApproved = true;
+        gate.advanceForward("execute", false);
+        persistAndSync(ctx);
+        ctx.ui.notify?.("Plan skipped — code edits unlocked.", "info");
+      } else if (picked === reviseOpt) {
+        ctx.ui.notify?.("Staying in brainstorming — tell Pi what to adjust.", "info");
+      }
+    }
+  });
+
   pi.on("tool_call", async (event, ctx) => {
     const check = gate.checkToolCall(event.toolName, (event.input ?? {}) as Record<string, unknown>, cwd, {
       chromeAvailable: hasChromeToolsInstalled(),
@@ -2071,6 +2354,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           persistAndSync(ctx);
         } else if (check.gate === "approval") {
           gate.state.brainstormApproved = true;
+          gate.state.planApproved = true;
           persistAndSync(ctx);
         } else if (check.gate === "ui") {
           gate.state.browserVerified = true;
@@ -2257,6 +2541,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     handler: async (_args, ctx) => {
       gate.state.trivialBypass = true;
       gate.state.brainstormApproved = true;
+      gate.state.planApproved = true;
       persistAndSync(ctx);
       ctx?.ui?.notify?.("Workflow gate bypassed for this repo session (/workflow-reset to re-enable).", "info");
     },
@@ -2290,6 +2575,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       if (target) {
         if (PHASES.indexOf(target) >= PHASES.indexOf("execute")) {
           gate.state.brainstormApproved = true;
+          gate.state.planApproved = true;
         }
         gate.advanceForward(target, false);
         persistAndSync(ctx);

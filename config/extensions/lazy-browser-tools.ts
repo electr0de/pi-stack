@@ -1,3 +1,5 @@
+import { execSync } from "node:child_process";
+import * as fs from "node:fs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -10,7 +12,45 @@ const PARAMS = Type.Object({
   }),
 });
 
+function detectChromeUsable(): { usable: boolean; reason?: string } {
+  if (process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+    return { usable: false, reason: "headless (use xvfb-run -a pi)" };
+  }
+  if (process.platform === "darwin") {
+    return fs.existsSync("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+      ? { usable: true }
+      : { usable: false, reason: "needs Google Chrome.app" };
+  }
+  if (process.platform === "linux") {
+    for (const p of [
+      "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-stable",
+      "/opt/google/chrome/chrome",
+      "/usr/local/bin/google-chrome",
+    ]) {
+      if (fs.existsSync(p)) return { usable: true };
+    }
+    try {
+      execSync("command -v google-chrome || command -v google-chrome-stable", {
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 1000,
+      });
+      return { usable: true };
+    } catch {
+      return { usable: false, reason: "needs google-chrome (not chromium)" };
+    }
+  }
+  return { usable: true };
+}
+
+function styledStatus(ctx: any, color: string, text: string): string {
+  const theme = ctx?.ui?.theme;
+  return theme?.fg ? theme.fg(color, text) : text;
+}
+
 export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
+  const chromeEnv = detectChromeUsable();
+
   const getChromeTools = () =>
     pi
       .getAllTools()
@@ -44,9 +84,11 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
         typeof (ctx as any)?.sessionManager?.getEntries === "function" &&
         ((ctx as any).sessionManager.getEntries() || []).length > 0;
       if (hasPriorEntries) return;
-      const { changed } = setChromeTools(false);
-      if (changed > 0) {
-        ctx?.ui?.setStatus?.("browser-tools", "browser: idle (/browser-tools on)");
+      const { changed, total } = setChromeTools(false);
+      if (total > 0 && !chromeEnv.usable) {
+        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "dim", `browser: unavailable (${chromeEnv.reason})`));
+      } else if (changed > 0) {
+        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "dim", "browser: idle (/browser-tools on)"));
       }
     });
   }
@@ -63,6 +105,18 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
     ],
     parameters: PARAMS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      if (params.enabled && !chromeEnv.usable) {
+        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "dim", `browser: unavailable (${chromeEnv.reason})`));
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Chrome DevTools tools cannot launch in this environment: ${chromeEnv.reason}. Skip browser verification or run Pi with 'xvfb-run -a pi' + Google Chrome.`,
+            },
+          ],
+          details: { enabled: false, total: getChromeTools().length, reason: chromeEnv.reason },
+        };
+      }
       const { changed, total } = setChromeTools(params.enabled);
       if (total === 0) {
         return {
@@ -75,8 +129,8 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
       ctx?.ui?.setStatus?.(
         "browser-tools",
         params.enabled
-          ? `browser: active (${total} tools, cache-pinned)`
-          : "browser: idle (/browser-tools on)",
+          ? styledStatus(ctx, "accent", `browser: active (${total} tools, cache-pinned)`)
+          : styledStatus(ctx, "dim", "browser: idle (/browser-tools on)"),
       );
       const names = getChromeTools().join(", ");
       const msg = params.enabled
@@ -96,9 +150,11 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
       const activeChrome = pi.getActiveTools().filter((t) => t.startsWith(CHROME_PREFIX));
       if (!arg || arg === "status") {
         ctx?.ui?.notify?.(
-          activeChrome.length > 0
-            ? `Browser tools: ON (${activeChrome.length} active)`
-            : `Browser tools: OFF (${getChromeTools().length} available on demand)`,
+          !chromeEnv.usable
+            ? `Browser tools: UNAVAILABLE (${chromeEnv.reason})`
+            : activeChrome.length > 0
+              ? `Browser tools: ON (${activeChrome.length} active)`
+              : `Browser tools: OFF (${getChromeTools().length} available on demand)`,
           "info",
         );
         return;
@@ -109,14 +165,17 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
           ctx?.ui?.notify?.("No chrome_* tools installed (install npm:pi-chrome-dev-tools).", "warning");
           return;
         }
-        ctx?.ui?.setStatus?.("browser-tools", `browser: active (${total} tools, cache-pinned)`);
+        if (!chromeEnv.usable) {
+          ctx?.ui?.notify?.(`Enabled ${total} Chrome tools, but note: ${chromeEnv.reason}.`, "warning");
+        }
+        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "accent", `browser: active (${total} tools, cache-pinned)`));
         ctx?.ui?.notify?.(`Enabled ${total} Chrome DevTools tools.`, "info");
         return;
       }
       if (arg === "off") {
-        const { total } = setChromeTools(false);
-        ctx?.ui?.setStatus?.("browser-tools", "browser: idle (/browser-tools on)");
-        ctx?.ui?.notify?.(`Disabled ${total} Chrome DevTools tools.`, "info");
+        setChromeTools(false);
+        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "dim", "browser: idle (/browser-tools on)"));
+        ctx?.ui?.notify?.("Disabled Chrome DevTools tools.", "info");
         return;
       }
       ctx?.ui?.notify?.("Usage: /browser-tools [on|off|status]", "warning");

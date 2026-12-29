@@ -6,7 +6,7 @@
 Before editing source code or dispatching mutating subagents, call `workflow_decision({ action: "triage", ... })` once (after brief recon) to honestly declare:
 - `kind`: `trivial_fix` | `bugfix` | `feature` | `ui_only` | `research` | `refactor` | `chore_config`
 - `needsBrainstorm`, `needsBrowserVerify`, `needsRedTeam`, `skillsToLoad`, `testCommand`, `verifyMethod`, `libraryCheck`, and `reason`.
-- Follow the tailored checklist returned by `workflow_decision`. When `[AWAITING APPROVAL]` is active, stop immediately, present 2–3 approaches with trade-offs + clarifying questions, and wait for user approval (never bypass via `bash` redirection, `systematic-debugging`, or `subagent(implementer)`).
+- Follow the tailored checklist returned by `workflow_decision`. During brainstorming, ask clarifying/design questions **one at a time** via `ask_user({ question, options })` (recommended option first), write the design doc (`docs/plans/*-design.md`) and plan doc (`docs/plans/*-plan.md`), and wait for plan approval before editing code/tests (never bypass via `bash` redirection, `ctx_execute`, `systematic-debugging`, or `subagent(implementer)`).
 - Honor repo `AGENTS.md` constraints (e.g., *"never commit unless asked"*). Recon (repo runbooks, `graphify-out/`) never replaces `brainstorming`.
 
 ## 2. Task-Triggered Skills (Read `<location>` from `<available_skills>`)

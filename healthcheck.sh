@@ -216,17 +216,36 @@ else
   record_check "tools" "INFO" "graphify CLI" "not installed (optional — per-repo code graphs)" "Install with: uv tool install graphifyy"
 fi
 
-CHROME_BIN=""
-for cb in google-chrome google-chrome-stable chromium chromium-browser brave brave-browser; do
+GOOGLE_CHROME_BIN=""
+ALT_BROWSER_BIN=""
+for cb in google-chrome google-chrome-stable; do
   if command -v "$cb" >/dev/null 2>&1; then
-    CHROME_BIN="$cb"
+    GOOGLE_CHROME_BIN="$cb"
     break
   fi
 done
-if [ -n "$CHROME_BIN" ]; then
-  record_check "tools" "PASS" "Browser (Chrome/Chromium)" "$CHROME_BIN"
+if [ -z "$GOOGLE_CHROME_BIN" ] && [ "$(uname -s)" = "Darwin" ] && [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then
+  GOOGLE_CHROME_BIN="Google Chrome.app"
+fi
+if [ -z "$GOOGLE_CHROME_BIN" ]; then
+  for cb in chromium chromium-browser brave brave-browser; do
+    if command -v "$cb" >/dev/null 2>&1; then
+      ALT_BROWSER_BIN="$cb"
+      break
+    fi
+  done
+fi
+
+if [ -n "$GOOGLE_CHROME_BIN" ]; then
+  if [ "$(uname -s)" = "Linux" ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    record_check "tools" "INFO" "Browser (Google Chrome)" "$GOOGLE_CHROME_BIN found, but headless Linux (no DISPLAY/WAYLAND_DISPLAY) — chrome_* auto-skipped" "To use browser tools on a server: sudo apt install -y xvfb && xvfb-run -a pi"
+  else
+    record_check "tools" "PASS" "Browser (Google Chrome)" "$GOOGLE_CHROME_BIN (ready for pi-chrome-dev-tools)"
+  fi
+elif [ -n "$ALT_BROWSER_BIN" ]; then
+  record_check "tools" "INFO" "Browser (Google Chrome)" "found $ALT_BROWSER_BIN, but pi-chrome-dev-tools requires Google Chrome — chrome_* auto-skipped" "Optional: install Google Chrome (and on headless servers run 'xvfb-run -a pi')"
 else
-  record_check "tools" "INFO" "Browser (Chrome/Chromium)" "not found (optional — needed for browser debugging tools)"
+  record_check "tools" "INFO" "Browser (Google Chrome)" "not found (optional — chrome_* tools auto-skipped)"
 fi
 
 # Stop early if node is missing since remaining checks use node for JSON/HTTP
