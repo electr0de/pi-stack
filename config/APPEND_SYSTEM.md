@@ -7,6 +7,7 @@ Before editing source code or dispatching mutating subagents, call `workflow_dec
 - `kind`: `trivial_fix` | `bugfix` | `feature` | `ui_only` | `research` | `refactor` | `chore_config`
 - `needsBrainstorm`, `needsBrowserVerify`, `needsRedTeam`, `skillsToLoad`, `testCommand`, `verifyMethod`, `libraryCheck`, and `reason`.
 - Follow the tailored checklist returned by `workflow_decision`. During brainstorming, ask clarifying/design questions **one at a time** via `ask_user({ question, options })` (recommended option first), write the design doc (`docs/plans/*-design.md`) and plan doc (`docs/plans/*-plan.md`), and wait for plan approval before editing code/tests (never bypass via `bash` redirection, `ctx_execute`, `systematic-debugging`, or `subagent(implementer)`).
+- **Git hygiene:** On brainstormed features/refactors/UI work, NEVER edit code directly on `main`/`master` (or in an uninitialized non-git directory) — create a feature branch or isolated worktree (`/skill:using-git-worktrees`) first, make small atomic commits per completed task, and finish via `/skill:finishing-a-development-branch` (unless repo `AGENTS.md` explicitly forbids commits).
 - Honor repo `AGENTS.md` constraints (e.g., *"never commit unless asked"*). Recon (repo runbooks, `graphify-out/`) never replaces `brainstorming`.
 
 ## 2. Task-Triggered Skills (Read `<location>` from `<available_skills>`)

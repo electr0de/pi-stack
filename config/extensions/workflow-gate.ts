@@ -57,6 +57,7 @@ export interface WorkflowGateState {
   redRunObserved: boolean;
   tddWarned: boolean;
   branchWarned: boolean;
+  branchOverride?: boolean;
   brainstormApproved: boolean;
   planApproved: boolean;
   lastTestFailed: boolean;
@@ -192,6 +193,7 @@ export function createInitialState(): WorkflowGateState {
     redRunObserved: false,
     tddWarned: false,
     branchWarned: false,
+    branchOverride: false,
     brainstormApproved: false,
     planApproved: false,
     lastTestFailed: false,
@@ -276,6 +278,7 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
   boolField("redRunObserved");
   boolField("tddWarned");
   boolField("branchWarned");
+  boolField("branchOverride");
   boolField("brainstormApproved");
   boolField("planApproved");
   boolField("lastTestFailed");
@@ -1459,12 +1462,53 @@ export class WorkflowGate {
     return !this.state.triage;
   }
 
+  private checkProtectedBranch(
+    targetDir: string,
+    attemptedTool: string,
+    overrideBranch?: string | null,
+  ): { gate: "branch"; reason: string } | null {
+    if (this.state.trivialBypass || this.state.branchOverride) return null;
+    if (this.state.triage?.needsBrainstorm !== true) return null;
+
+    let branch: string | null;
+    if (overrideBranch !== undefined) {
+      branch = overrideBranch;
+    } else {
+      // Walk up to nearest existing directory (in case creating a new nested file inside a worktree)
+      let probe = path.resolve(targetDir);
+      while (!fs.existsSync(probe)) {
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
+      branch = getCurrentGitBranch(probe);
+    }
+
+    if (branch === "main" || branch === "master") {
+      return {
+        gate: "branch",
+        reason:
+          `⚠️ WORKFLOW GATE [PROTECTED BRANCH]: Blocked \`${attemptedTool}\` directly on \`${branch}\` during a brainstorm workflow. ` +
+          `Code edits on \`${branch}\` are NOT allowed — create a feature branch (\`git checkout -b feat/<topic>\`) or isolated worktree (\`/skill:using-git-worktrees\`) first, and make small atomic commits per task.`,
+      };
+    }
+    if (branch === null) {
+      return {
+        gate: "branch",
+        reason:
+          `⚠️ WORKFLOW GATE [GIT HYGIENE REQUIRED]: Blocked \`${attemptedTool}\` because this brainstorm workflow has no git repository / feature branch yet. ` +
+          `Initialize git and switch to a feature branch first (e.g. \`git init -b main && git add docs/ && git commit -m "docs: design and plan" && git checkout -b feat/<topic>\`), then commit atomically per task.`,
+      };
+    }
+    return null;
+  }
+
   checkToolCall(
     toolName: string,
     input: Record<string, unknown>,
     cwd: string,
-    opts?: { chromeAvailable?: boolean },
-  ): { gate: "triage" | "brainstorm" | "approval" | "scope_drift" | "verify" | "ui" | "tamper"; reason: string } | null {
+    opts?: { chromeAvailable?: boolean; currentBranch?: string | null },
+  ): { gate: "triage" | "brainstorm" | "approval" | "branch" | "scope_drift" | "verify" | "ui" | "tamper"; reason: string } | null {
     if (toolName === "read") {
       const rawPath = normalizeToolPath(input.path);
       if (rawPath) {
@@ -1563,6 +1607,14 @@ export class WorkflowGate {
         };
       }
 
+      const targetDir = path.dirname(
+        path.isAbsolute(normalizeToolPath(input.path))
+          ? path.resolve(normalizeToolPath(input.path))
+          : path.resolve(cwd, normalizeToolPath(input.path)),
+      );
+      const branchCheck = this.checkProtectedBranch(targetDir, toolName, opts?.currentBranch);
+      if (branchCheck) return branchCheck;
+
       return null;
     }
 
@@ -1570,11 +1622,15 @@ export class WorkflowGate {
 
     if (toolName === "bash") {
       const command = String(input.command ?? "");
-      if (this.isAwaitingApproval() && isRepoFileWriteBash(command)) {
-        return {
-          gate: "approval",
-          reason: this.approvalBlockReason("bash"),
-        };
+      if (isRepoFileWriteBash(command)) {
+        if (this.isAwaitingApproval()) {
+          return {
+            gate: "approval",
+            reason: this.approvalBlockReason("bash"),
+          };
+        }
+        const branchCheck = this.checkProtectedBranch(cwd, "bash", opts?.currentBranch);
+        if (branchCheck) return branchCheck;
       }
       const gateAction = detectGitGateAction(command);
       const verifyNeeded = this.state.triage?.verifyMethod !== "none_docs";
@@ -1625,6 +1681,8 @@ export class WorkflowGate {
               "⚠️ WORKFLOW GATE [DECISION REQUIRED]: Call workflow_decision({ action: \"triage\", ... }) before writing repo files via ctx_execute.",
           };
         }
+        const branchCheck = this.checkProtectedBranch(cwd, toolName, opts?.currentBranch);
+        if (branchCheck) return branchCheck;
       }
     }
 
@@ -1641,7 +1699,8 @@ export class WorkflowGate {
           if (c && typeof (c as any).agent === "string") requested.push((c as any).agent);
         }
       }
-      const mutating = requested.filter((a) => !isReadOnlyAgent(a, cwd));
+      const subCwd = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : cwd;
+      const mutating = requested.filter((a) => !isReadOnlyAgent(a, subCwd));
       if (mutating.length > 0) {
         if (this.isAwaitingApproval()) {
           return {
@@ -1656,6 +1715,8 @@ export class WorkflowGate {
               `⚠️ WORKFLOW GATE [DECISION REQUIRED]: Call workflow_decision({ action: "triage", ... }) before dispatching mutating subagent (${mutating.join(", ")}). (Read-only subagents like \`researcher\` are allowed during Recon.)`,
           };
         }
+        const branchCheck = this.checkProtectedBranch(subCwd, `subagent(${mutating.join(", ")})`, opts?.currentBranch);
+        if (branchCheck) return branchCheck;
       }
     }
 
@@ -2386,7 +2447,15 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       if (decision.kind === "research") {
         lines.push("- Research mode: read `deep-research` AND `research-bridge` skills (<location> from <available_skills>), use `web_search`/`fetch_content`, and write both `REPORT.md` and `AGENT_REFERENCE.md`. Coding gates disabled.");
       } else if (decision.needsBrainstorm) {
-        lines.push("- Brainstorm & Approval active: read `brainstorming` (and any UI/domain skill like `impeccable`) from `<available_skills>`, present 2–3 approaches with trade-offs (preferring small battle-tested libraries for parsers/evaluators/crypto/ML), and WAIT for user approval before editing code/tests.");
+        lines.push("- Brainstorm & Approval active: read `brainstorming` (and any UI/domain skill like `impeccable`) from `<available_skills>`, ask clarifying questions one at a time via `ask_user`, write `docs/plans/*-design.md` and `docs/plans/*-plan.md`, and WAIT for plan approval before editing code/tests.");
+        const curBranch = getCurrentGitBranch(cwd);
+        if (curBranch === null) {
+          lines.push("- Git hygiene (ENFORCED): No git repo yet — before editing code, initialize git and switch to a feature branch (`git init -b main && git add docs/ && git commit -m \"docs: design and plan\" && git checkout -b feat/<topic>`), then commit atomically per task.");
+        } else if (curBranch === "main" || curBranch === "master") {
+          lines.push(`- Git hygiene (ENFORCED): Currently on \`${curBranch}\` — direct code edits on \`${curBranch}\` are BLOCKED. Create a feature branch (\`git checkout -b feat/<topic>\`) or worktree (\`/skill:using-git-worktrees\`) before coding, and make small atomic commits per task.`);
+        } else {
+          lines.push(`- Git hygiene: On branch \`${curBranch}\` — make small atomic commits per task and finish via \`/skill:finishing-a-development-branch\`.`);
+        }
       } else if (decision.kind === "bugfix") {
         lines.push("- Bugfix mode: read `systematic-debugging` from `<available_skills>` first, reproduce root cause, write regression test, fix, verify, and run `red-team` review.");
       } else if (decision.kind === "trivial_fix") {
@@ -2609,9 +2678,11 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
                 ? hasPlan
                   ? `Workflow Gate: Plan saved (${gate.state.artifacts.plan}) but not yet approved. What next?`
                   : "Workflow Gate: Design/plan not yet approved. Allow edits now?"
-                : check.gate === "ui"
-                  ? "Workflow Gate: Committing UI changes without Chrome verification. Allow?"
-                  : "Workflow Gate: Committing/merging with unverified edits. Allow?";
+                : check.gate === "branch"
+                  ? "Workflow Gate: Brainstorm workflow cannot edit code on main/master (or without a git feature branch)."
+                  : check.gate === "ui"
+                    ? "Workflow Gate: Committing UI changes without Chrome verification. Allow?"
+                    : "Workflow Gate: Committing/merging with unverified edits. Allow?";
       const allowLabel =
         check.gate === "tamper"
           ? "Allow this edit once"
@@ -2621,11 +2692,15 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
               ? hasPlan
                 ? "Approve plan & allow edits now"
                 : "Allow — approve and edit now"
-              : "Allow anyway (override gate)";
+              : check.gate === "branch"
+                ? "Allow editing on current branch/non-git for this session"
+                : "Allow anyway (override gate)";
       const blockLabel =
         check.gate === "approval" && hasPlan
           ? "Block — stop so I can review the plan first"
-          : "Block — follow workflow gate";
+          : check.gate === "branch"
+            ? "Block — create feature branch/worktree first"
+            : "Block — follow workflow gate";
       const choice = await ctx.ui.select(label, [blockLabel, allowLabel]);
       if (choice === allowLabel) {
         if (check.gate === "triage" || check.gate === "brainstorm" || check.gate === "scope_drift") {
@@ -2634,6 +2709,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         } else if (check.gate === "approval") {
           gate.state.brainstormApproved = true;
           gate.state.planApproved = true;
+          persistAndSync(ctx);
+        } else if (check.gate === "branch") {
+          gate.state.branchOverride = true;
           persistAndSync(ctx);
         } else if (check.gate === "ui") {
           gate.state.browserVerified = true;
