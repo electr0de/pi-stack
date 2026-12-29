@@ -679,6 +679,7 @@ backup_item() {
 
 info "Saving backup snapshot to: $RUN_BACKUP_DIR"
 backup_item "$PI_AGENT_DIR/settings.json" "pi/settings.json"
+backup_item "$PI_AGENT_DIR/workflow-gate.json" "pi/workflow-gate.json"
 backup_item "$WEB_SEARCH_CFG" "pi/web-search.json"
 printf '%s\n' "$WEB_SEARCH_CFG" > "$RUN_BACKUP_DIR/web-search-cfg-path.txt"
 backup_item "$PI_AGENT_DIR/SYSTEM.md" "pi/SYSTEM.md"
@@ -765,6 +766,7 @@ if [ "$PRIOR_STATUS" = "failed" ] || [ "$PRIOR_STATUS" = "in_progress" ] || [ "$
     "$PI_AGENT_DIR/extensions/lazy-browser-tools.ts" \
     "$PI_AGENT_DIR/extensions/workflow-gate.ts" \
     "$PI_AGENT_DIR/extensions/lib" \
+    "$PI_AGENT_DIR/workflow-gate.json" \
     "$PI_AGENT_DIR/skills/research-bridge" \
     "$PI_AGENT_DIR/agents" \
     "$PONYTAIL_CFG" \
@@ -1197,6 +1199,9 @@ cp "$CONFIG_DIR/extensions/lib/"*.ts "$PI_AGENT_DIR/extensions/lib/"
 cp "$CONFIG_DIR/skills/research-bridge/SKILL.md" "$PI_AGENT_DIR/skills/research-bridge/SKILL.md"
 cp "$CONFIG_DIR/agents/"*.md "$PI_AGENT_DIR/agents/"
 cp "$CONFIG_DIR/ponytail/config.json" "$PONYTAIL_CFG"
+if [ ! -f "$PI_AGENT_DIR/workflow-gate.json" ]; then
+  cp "$CONFIG_DIR/workflow-gate.json" "$PI_AGENT_DIR/workflow-gate.json"
+fi
 
 # ---------------------------------------------------------------------------
 # 9. Smart-Merge settings.json (preserves existing provider/model/theme/etc.)

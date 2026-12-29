@@ -1,0 +1,5 @@
+{
+  "criticMode": "shortcuts-only",
+  "criticModel": "auto-free",
+  "criticTimeoutMs": 12000
+}

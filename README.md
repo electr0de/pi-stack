@@ -39,11 +39,42 @@ For hosting `degoog` on a separate server or NAS (e.g., Unraid), see [degoog/REA
 ## How It Works Day-to-Day
 
 - **Small fixes vs. larger tasks:** Quick 1-file fixes go straight to code and tests. Features, refactors, and UI work pause on Turn 1 to present 2–3 approaches and wait for your OK before editing files. If you want it to skip straight to coding, click **Allow** in the prompt or run `/workflow-bypass`.
-- **Decision critic:** Before editing, Pi declares the task scope, test command, and needed tools via `workflow_decision`. A lightweight critic only runs when the agent tries a shortcut (skipping brainstorm/tests/red-team), runs an unfamiliar custom test script, or edits an ambiguous UI file. If you have an OpenRouter key, it uses OpenRouter's free tier (`openrouter/free` with fallbacks) automatically; otherwise it falls back to your active model. Turn it off anytime with `/workflow-critic off`, or pin a model with `/workflow-critic model <provider/id>`.
 - **Browser tools:** Chrome tools stay off on backend and CLI sessions. On UI tasks, Pi turns them on once at the start and leaves them on for that session so prompt caching stays intact. They reset to off on the next session.
 - **Graphify is opt-in per repo:** Nothing runs globally. Inside a project, run `/graphify .` (or `graphify update .`) to build the code graph; Pi's footer will show `graphify active`. Add `graphify-out/` to your `.gitignore`.
 - **No `.pi/` clutter in repos:** Workflow state and learned repo profiles are stored outside your repos in `~/.pi/agent/workflow-gate/`.
 - **Reviews and deep research:** Non-trivial tasks finish with a read-only `red-team` subagent pass. Asking Pi for deep research produces both `REPORT.md` (for humans, with citations) and `AGENT_REFERENCE.md` (compact reference for coding agents).
+
+## Decision Model Configuration
+
+Before editing code, Pi calls `workflow_decision` to declare the task type, test command, and whether brainstorm, browser verification, or a red-team review is needed. A lightweight decision model checks shortcuts, unrecognized custom test scripts, and ambiguous UI files (like email templates vs. browser pages).
+
+Settings live in `~/.pi/agent/workflow-gate.json` (installed with defaults below):
+
+```json
+{
+  "criticMode": "shortcuts-only",
+  "criticModel": "auto-free",
+  "criticTimeoutMs": 12000
+}
+```
+
+- **`criticMode`:**
+  - `"shortcuts-only"` *(default)* — only runs when the agent tries to skip brainstorm/UI/red-team, runs a custom test script, or edits an ambiguous UI file.
+  - `"always"` — checks every triage decision.
+  - `"off"` — disables LLM judging completely (keeps manifest discovery, scope-drift checks, and interactive prompts).
+- **`criticModel`:**
+  - `"auto-free"` *(default)* — if you have an OpenRouter key in Pi, tries `openrouter/free`, then `google/gemma-4-26b-a4b-it:free`, then `scaledown/toolcall-fast:free` ($0), and falls back to your active session model if OpenRouter is unavailable.
+  - `"active"` — always uses your current session model.
+  - `"<provider>/<model-id>"` — pins a specific model (e.g., `"deepseek/deepseek-flash"` or a local model).
+- **`criticTimeoutMs`:** Total time budget in ms (`2000`–`30000`, default `12000`).
+
+You can also change this live inside Pi without editing JSON:
+
+```text
+/workflow-critic status
+/workflow-critic shortcuts-only | always | off
+/workflow-critic model auto-free | active | <provider>/<model-id>
+```
 
 ## What Gets Installed
 
