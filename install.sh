@@ -59,6 +59,8 @@ SKIP_GRAPHIFY=0
 SKIP_WEB_CONFIG=0
 DEGOOG_MODE=""         # local | url | public
 DEGOOG_URL_ARG=""
+CRITIC_MODE_ARG=""     # shortcuts-only | always | off
+CRITIC_MODEL_ARG=""    # auto-free | active | provider/model-id
 DISABLE_UNUSED_BUILTINS=1
 
 usage() {
@@ -79,6 +81,8 @@ Options:
   --degoog-url <url>      Point pi-web-access at an existing self-hosted degoog URL
                           (e.g. http://192.168.1.50:4444 or https://degoog.example.com)
   --public-degoog         Explicitly opt out of local degoog and use https://degoog.org
+  --critic-mode <mode>    Decision model mode: shortcuts-only (default), always, or off
+  --critic-model <model>  Decision model: auto-free (default), active, or <provider>/<model-id>
   --skip-packages         Skip `pi install` for npm packages
   --skip-skills           Skip `npx skills add` for impeccable and deep-research
   --skip-graphify         Skip `graphifyy` Python CLI installation
@@ -106,6 +110,22 @@ while [ $# -gt 0 ]; do
       ;;
     --public-degoog)
       DEGOOG_MODE="public"
+      ;;
+    --critic-mode)
+      shift
+      CRITIC_MODE_ARG="${1:-}"
+      case "$CRITIC_MODE_ARG" in
+        shortcuts-only|always|off) ;;
+        *) echo "[ERR] --critic-mode must be shortcuts-only, always, or off." >&2; exit 1 ;;
+      esac
+      ;;
+    --critic-model)
+      shift
+      CRITIC_MODEL_ARG="${1:-}"
+      if [ -z "$CRITIC_MODEL_ARG" ]; then
+        echo "[ERR] --critic-model requires a value (auto-free, active, or <provider>/<model-id>)." >&2
+        exit 1
+      fi
       ;;
     --skip-packages) SKIP_PACKAGES=1 ;;
     --skip-skills) SKIP_SKILLS=1 ;;
@@ -566,12 +586,78 @@ if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
     fi
   fi
 
+  # Decision Model Critic prompt
+  if [ -z "$CRITIC_MODE_ARG" ] && [ -z "$CRITIC_MODEL_ARG" ]; then
+    HAS_OPENROUTER_AUTH=0
+    if [ -f "$PI_AGENT_DIR/auth.json" ]; then
+      HAS_OPENROUTER_AUTH="$(node -e '
+        try {
+          const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+          console.log(a && a.openrouter ? "1" : "0");
+        } catch { console.log("0"); }
+      ' "$PI_AGENT_DIR/auth.json" 2>/dev/null || echo 0)"
+    fi
+    echo ""
+    echo "Decision Model Critic (checks shortcuts, custom test scripts, and ambiguous UI files):"
+    if [ "$HAS_OPENROUTER_AUTH" = "1" ]; then
+      echo "  [1] Auto-free (Default) — OpenRouter free tier detected (falls back to active model)"
+    else
+      echo "  [1] Auto-free (Default) — uses OpenRouter free tier if added later, otherwise your active model"
+    fi
+    echo "  [2] Active model        — always use your current Pi session model"
+    echo "  [3] Custom model        — provide a specific model (<provider>/<model-id>)"
+    echo "  [4] Off                 — disable LLM critic (keep manifest checks & interactive prompts)"
+    while true; do
+      printf "Choose Decision Model [1]: "
+      read -r cm_choice
+      cm_choice="${cm_choice:-1}"
+      case "$cm_choice" in
+        1)
+          CRITIC_MODE_ARG="shortcuts-only"
+          CRITIC_MODEL_ARG="auto-free"
+          break
+          ;;
+        2)
+          CRITIC_MODE_ARG="shortcuts-only"
+          CRITIC_MODEL_ARG="active"
+          break
+          ;;
+        3)
+          CRITIC_MODE_ARG="shortcuts-only"
+          while true; do
+            printf "Enter decision model (<provider>/<model-id>, e.g. openrouter/google/gemma-4-26b-a4b-it:free): "
+            read -r m_in
+            m_in="$(echo "$m_in" | xargs)"
+            if [[ "$m_in" == */* ]] && [[ "$m_in" != *" "* ]]; then
+              CRITIC_MODEL_ARG="$m_in"
+              break
+            fi
+            warn "Expected <provider>/<model-id> with no spaces. Try again."
+          done
+          break
+          ;;
+        4)
+          CRITIC_MODE_ARG="off"
+          CRITIC_MODEL_ARG="auto-free"
+          break
+          ;;
+        *)
+          warn "Please enter 1, 2, 3, or 4."
+          ;;
+      esac
+    done
+    echo ""
+  fi
+  CRITIC_MODE_ARG="${CRITIC_MODE_ARG:-shortcuts-only}"
+  CRITIC_MODEL_ARG="${CRITIC_MODEL_ARG:-auto-free}"
+
   # Pre-install summary confirmation
   echo "Ready to install Pi Optimized Stack:"
   echo "  - Backup dir:    $BACKUPS_ROOT"
   echo "  - Pi packages:   $([ "$SKIP_PACKAGES" -eq 0 ] && echo "7 stock packages" || echo "skipped")"
   echo "  - Skills:        $([ "$SKIP_SKILLS" -eq 0 ] && echo "impeccable + deep-research + research-bridge" || echo "skipped")"
   echo "  - Graphify CLI:  $([ "$SKIP_GRAPHIFY" -eq 0 ] && echo "install/verify graphifyy" || echo "skipped")"
+  echo "  - Decision model: mode=$CRITIC_MODE_ARG, model=$CRITIC_MODEL_ARG"
   if [ "$SKIP_WEB_CONFIG" -eq 1 ]; then
     echo "  - Web search:    skipped"
   elif [ "$DEGOOG_MODE" = "local" ]; then
@@ -590,6 +676,8 @@ if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
   esac
 else
   # Non-interactive defaults: Local-First!
+  CRITIC_MODE_ARG="${CRITIC_MODE_ARG:-shortcuts-only}"
+  CRITIC_MODEL_ARG="${CRITIC_MODEL_ARG:-auto-free}"
   if [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ -z "$DEGOOG_MODE" ]; then
     DEGOOG_MODE="local"
   fi
@@ -1199,9 +1287,18 @@ cp "$CONFIG_DIR/extensions/lib/"*.ts "$PI_AGENT_DIR/extensions/lib/"
 cp "$CONFIG_DIR/skills/research-bridge/SKILL.md" "$PI_AGENT_DIR/skills/research-bridge/SKILL.md"
 cp "$CONFIG_DIR/agents/"*.md "$PI_AGENT_DIR/agents/"
 cp "$CONFIG_DIR/ponytail/config.json" "$PONYTAIL_CFG"
-if [ ! -f "$PI_AGENT_DIR/workflow-gate.json" ]; then
-  cp "$CONFIG_DIR/workflow-gate.json" "$PI_AGENT_DIR/workflow-gate.json"
-fi
+node -e '
+  const fs = require("fs");
+  const [cfgPath, mode, model] = process.argv.slice(1);
+  let prev = {};
+  try { prev = JSON.parse(fs.readFileSync(cfgPath, "utf8")); } catch {}
+  const next = {
+    criticMode: mode || prev.criticMode || "shortcuts-only",
+    criticModel: model || prev.criticModel || "auto-free",
+    criticTimeoutMs: typeof prev.criticTimeoutMs === "number" ? prev.criticTimeoutMs : 12000,
+  };
+  fs.writeFileSync(cfgPath, JSON.stringify(next, null, 2) + "\n");
+' "$PI_AGENT_DIR/workflow-gate.json" "$CRITIC_MODE_ARG" "$CRITIC_MODEL_ARG"
 
 # ---------------------------------------------------------------------------
 # 9. Smart-Merge settings.json (preserves existing provider/model/theme/etc.)
@@ -1280,6 +1377,7 @@ ok "settings.json merged cleanly."
 CURRENT_STEP="verify"
 info "Verifying installation..."
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$PI_AGENT_DIR/settings.json"
+node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$PI_AGENT_DIR/workflow-gate.json"
 node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$PONYTAIL_CFG"
 [ -f "$WEB_SEARCH_CFG" ] && node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$WEB_SEARCH_CFG"
 ok "JSON configs valid."
@@ -1304,6 +1402,9 @@ Baseline backup (original pre-stack setup):
 
 Web search config:
   $WEB_STATUS_LINE
+
+Decision model config:
+  $PI_AGENT_DIR/workflow-gate.json (mode: $CRITIC_MODE_ARG, model: $CRITIC_MODEL_ARG)
 
 IMPORTANT — Graphify is per-repo opt-in (NOT active globally by default):
   To activate Graphify in any project, open Pi in that repo and run:

@@ -30,7 +30,7 @@ Non-interactive flags:
 ./install.sh --yes --public-degoog                 # opt out of local containers and use public degoog.org
 ```
 
-Other flags: `--skip-packages`, `--skip-skills`, `--skip-graphify`, `--skip-web-config`, `--keep-builtins`.
+Other flags: `--critic-mode <shortcuts-only|always|off>`, `--critic-model <auto-free|active|provider/id>`, `--skip-packages`, `--skip-skills`, `--skip-graphify`, `--skip-web-config`, `--keep-builtins`.
 
 **Backups and retries:** Your original pre-stack config is saved once as an immutable baseline under `~/.pi/agent/backups/`. If an install fails halfway, re-running `./install.sh` archives and cleans up the leftover artifacts automatically. Local `degoog` will never silently fall back to public `degoog.org` if containers fail.
 
@@ -48,7 +48,7 @@ For hosting `degoog` on a separate server or NAS (e.g., Unraid), see [degoog/REA
 
 Before editing code, Pi calls `workflow_decision` to declare the task type, test command, and whether brainstorm, browser verification, or a red-team review is needed. A lightweight decision model checks shortcuts, unrecognized custom test scripts, and ambiguous UI files (like email templates vs. browser pages).
 
-Settings live in `~/.pi/agent/workflow-gate.json` (installed with defaults below):
+During `./install.sh`, the setup wizard asks which decision model to use (you can pass your own `<provider>/<model-id>`, pick `auto-free` or `active`, or turn it `off`). Settings are saved to `~/.pi/agent/workflow-gate.json`:
 
 ```json
 {
