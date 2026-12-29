@@ -18,12 +18,15 @@ import {
 import {
   getDirectOpenRouterKey,
   judgeCustomTestCommand,
+  judgeExecutionStrategy,
   judgeReviewVerdict,
   judgeTriageDecision,
   judgeUiFile,
+  judgeUserApprovalIntent,
   loadJudgeConfig,
   saveJudgeConfig,
   resolveCriticCandidates,
+  type ApprovalIntent,
   type CriticMode,
   type DecisionJudgeConfig,
   type TriageDecisionInput,
@@ -65,6 +68,7 @@ export interface WorkflowGateState {
   planPrompted?: boolean;
   needsRedTeamRerun?: boolean;
   redTeamRerunPrompted?: boolean;
+  completionPrompted?: boolean;
   trivialBypass?: boolean;
   planTotalTasks: number;
   planCompletedIndices: number[];
@@ -201,6 +205,7 @@ export function createInitialState(): WorkflowGateState {
     planPrompted: false,
     needsRedTeamRerun: false,
     redTeamRerunPrompted: false,
+    completionPrompted: false,
     trivialBypass: false,
     planTotalTasks: 0,
     planCompletedIndices: [],
@@ -286,6 +291,7 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
   boolField("planPrompted");
   boolField("needsRedTeamRerun");
   boolField("redTeamRerunPrompted");
+  boolField("completionPrompted");
   boolField("trivialBypass");
 
   if (
@@ -380,6 +386,19 @@ export function isUiFile(relPath: string, hasNextOrNuxt = false): boolean {
   }
   if (MARKUP_UI_EXTS.has(path.extname(lower)) || lower.endsWith(".blade.php")) return true;
   return /(^|\/)(?:public|static|frontend|web|client|ui|templates|components|pages|views)\/.*\.(?:m?js|ts)$/i.test(lower);
+}
+
+const UI_CONTENT_SIGNAL_PATTERNS: RegExp[] = [
+  /\b(?:document\.(?:getElementById|querySelector|createElement|body)|window\.(?:addEventListener|location)|\.innerHTML\s*=|canvas\.getContext\s*\()/i,
+  /\b(?:from\s+["'](?:react|react-dom|vue|svelte|solid-js|preact|chart\.js|lit|@angular\/core)["']|createRoot\s*\()/,
+  /\b(?:import\s+streamlit\b|import\s+gradio\b|from\s+nicegui\b|import\s+dash\b|\brender_template\s*\()/,
+  /\b(?:leptos::|yew::|dioxus::|"html\/template"|hx-(?:get|post|put|delete|swap)=)/,
+];
+
+export function hasBrowserUiContentSignals(snippet: string): boolean {
+  const s = String(snippet || "");
+  if (!s.trim()) return false;
+  return UI_CONTENT_SIGNAL_PATTERNS.some((re) => re.test(s));
 }
 
 function splitCommandSegments(command: string): string[] {
@@ -1047,6 +1066,7 @@ export class WorkflowGate {
   private invalidatePostExecutePhases(): void {
     this.state.verified = false;
     this.state.reviewed = false;
+    this.state.completionPrompted = false;
     if (this.state.phases.verify === "complete" || this.state.phases.verify === "active") {
       this.state.phases.verify = "pending";
     }
@@ -1072,6 +1092,45 @@ export class WorkflowGate {
         }
       }
     }
+  }
+
+  applyApprovalIntent(
+    intent: ApprovalIntent,
+    _executionMode?: "subagent" | "direct" | "unspecified",
+  ): boolean {
+    if (intent === "approve_plan") {
+      this.state.brainstormApproved = true;
+      this.state.planApproved = true;
+      this.state.designPrompted = true;
+      this.state.planPrompted = true;
+      if (this.state.phases.brainstorm === "active") this.state.phases.brainstorm = "complete";
+      if (this.state.phases.plan === "active") this.state.phases.plan = "complete";
+      this.advanceForward("execute", false);
+      return true;
+    }
+    if (intent === "skip_plan_and_code") {
+      this.state.brainstormApproved = true;
+      this.state.planApproved = true;
+      this.state.designPrompted = true;
+      this.state.planPrompted = true;
+      if (this.state.phases.brainstorm === "active") this.state.phases.brainstorm = "complete";
+      this.advanceForward("execute", false);
+      return true;
+    }
+    if (intent === "approve_design_only") {
+      this.state.brainstormApproved = true;
+      this.state.designPrompted = true;
+      if (this.state.phases.brainstorm === "active") this.state.phases.brainstorm = "complete";
+      this.advanceForward("plan", false);
+      return true;
+    }
+    if (intent === "revise") {
+      this.state.planApproved = false;
+      this.state.designPrompted = false;
+      this.state.planPrompted = false;
+      return true;
+    }
+    return false;
   }
 
   onInput(text: string): boolean {
@@ -1141,7 +1200,7 @@ export class WorkflowGate {
     rawPath: string,
     cwd: string,
     currentBranch?: string | null,
-    opts?: { hasNextOrNuxt?: boolean; learned?: LearnedRepoProfile },
+    opts?: { hasNextOrNuxt?: boolean; learned?: LearnedRepoProfile; fileSnippet?: string },
   ): { changed: boolean; warnings: string[]; ambiguousUiCandidate?: string } {
     const rel = toRepoRelative(rawPath, cwd);
     if (!rel) return { changed: false, warnings: [] };
@@ -1205,7 +1264,15 @@ export class WorkflowGate {
       // Explicitly verified non-browser file (e.g., email template / API route)
     } else if (isUiFile(rel, Boolean(opts?.hasNextOrNuxt))) {
       if (this.state.triage && this.state.triage.needsBrowserVerify === false) {
-        // Model said no browser verify, yet edited a markup/UI-looking file -> inspect via Tier-2 Decision Judge!
+        // Model said no browser verify, yet edited a markup/UI-looking file -> inspect via Micro-Critic!
+        ambiguousUiCandidate = rel;
+      } else {
+        this.state.uiEdited = true;
+        this.state.browserVerified = false;
+      }
+    } else if (opts?.fileSnippet && hasBrowserUiContentSignals(opts.fileSnippet)) {
+      // Content-signal UI detection (e.g. Streamlit/Gradio .py, Leptos .rs, DOM-using .ts outside standard dirs)
+      if (this.state.triage && this.state.triage.needsBrowserVerify === false) {
         ambiguousUiCandidate = rel;
       } else {
         this.state.uiEdited = true;
@@ -1429,7 +1496,7 @@ export class WorkflowGate {
     return false;
   }
 
-  private isAwaitingApproval(): boolean {
+  public isAwaitingApproval(): boolean {
     if (this.state.trivialBypass || this.state.planApproved) return false;
     if (this.state.triage?.needsBrainstorm === true) return true;
     return this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending";
@@ -2130,13 +2197,43 @@ function activateChromeToolsOnce(pi: ExtensionAPI, ctx: any): { activated: boole
   return { activated: toAdd.length > 0, total: chromeTools.length };
 }
 
-function readSnippet(cwd: string, relPath: string, maxLines = 20): string {
+function readSnippet(cwd: string, relPath: string, maxLines = 25): string {
   try {
     const full = path.resolve(cwd, relPath);
     const txt = fs.readFileSync(full, "utf8");
-    return txt.split(/\r?\n/).slice(0, maxLines).join("\n").slice(0, 1000);
+    return txt.split(/\r?\n/).slice(0, maxLines).join("\n").slice(0, 1200);
   } catch {
     return "";
+  }
+}
+
+export function summarizePlanFile(cwd: string, relPath: string): { summary: string; taskCount: number } {
+  try {
+    const full = path.isAbsolute(relPath) ? relPath : path.resolve(cwd, relPath);
+    const txt = fs.readFileSync(full, "utf8");
+    const lines = txt.split(/\r?\n/);
+    const kept: string[] = [];
+    let taskCount = 0;
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (/^#{1,3}\s+/.test(trimmed)) {
+        kept.push(trimmed);
+        if (/^#{2,3}\s+Task\s+\d+/i.test(trimmed)) taskCount += 1;
+      } else if (/^\*\*(?:Goal|Architecture|Tech Stack|Files)\*\*/i.test(trimmed)) {
+        kept.push(trimmed);
+      } else if (/^-\s+(?:Create|Modify|Test):/i.test(trimmed)) {
+        kept.push(trimmed);
+      } else if (/^\d+\.\s+/.test(trimmed) && kept.length < 40) {
+        kept.push(trimmed);
+      }
+    }
+    if (taskCount === 0) {
+      taskCount = (txt.match(/^#{2,3}\s+(?:Task|Step|Phase)\b/gim) || []).length;
+    }
+    const summary = (kept.length > 0 ? kept.join("\n") : txt).slice(0, 1600);
+    return { summary, taskCount };
+  } catch {
+    return { summary: "", taskCount: 0 };
   }
 }
 
@@ -2301,6 +2398,33 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       if (!initialTaskPrompt) initialTaskPrompt = text;
       lastUserPrompt = text;
     }
+    const skill = parseSkillFromText(text);
+    // Slash skills (/skill:executing-plans, /skill:subagent-driven-development, etc.) are deterministic
+    if (skill || !gate.isAwaitingApproval() || !text) {
+      if (gate.onInput(text)) persistAndSync(ctx);
+      return;
+    }
+
+    // Natural-language reply while awaiting approval with design/plan docs -> route to Micro-Critic #2!
+    const hasDesignDoc = Boolean(gate.state.artifacts.brainstorm);
+    const hasPlanDoc = Boolean(gate.state.artifacts.plan);
+    if (judgeConfig.criticMode !== "off" && (hasDesignDoc || hasPlanDoc)) {
+      const verdict = await judgeUserApprovalIntent(ctx, judgeConfig, {
+        phase: hasPlanDoc ? "plan" : "brainstorm",
+        hasDesignDoc,
+        hasPlanDoc,
+        userReply: text,
+      });
+      if (verdict.invoked && !verdict.fallback) {
+        if (gate.applyApprovalIntent(verdict.intent, verdict.executionMode)) {
+          persistAndSync(ctx);
+        }
+        return;
+      }
+      // Fail-safe on judge outage: do not unlock code edits from an ambiguous chat reply
+      return;
+    }
+
     if (gate.onInput(text)) {
       persistAndSync(ctx);
     }
@@ -2531,8 +2655,44 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         answer = String(typed ?? "").trim() || "(no custom answer entered)";
       }
 
+      // If awaiting approval, let Micro-Critic #2 classify whether this ask_user answer approved the plan/design or requested revisions!
+      let gateNote = "";
+      const hasDesignDoc = Boolean(gate.state.artifacts.brainstorm);
+      const hasPlanDoc = Boolean(gate.state.artifacts.plan);
+      const looksApprovalQuestion =
+        hasDesignDoc ||
+        hasPlanDoc ||
+        /\b(?:approv|ready|proceed|start|implement|execut|subagent|direct|plan|design)\b/i.test(question);
+
+      if (gate.isAwaitingApproval() && looksApprovalQuestion && judgeConfig.criticMode !== "off") {
+        const verdict = await judgeUserApprovalIntent(ctx, judgeConfig, {
+          phase: hasPlanDoc ? "plan" : "brainstorm",
+          hasDesignDoc,
+          hasPlanDoc,
+          agentQuestion: question,
+          userReply: answer,
+        });
+        if (verdict.invoked && !verdict.fallback) {
+          const changed = gate.applyApprovalIntent(verdict.intent, verdict.executionMode);
+          if (changed) persistAndSync(ctx);
+          if (verdict.intent === "approve_plan" || verdict.intent === "skip_plan_and_code") {
+            const modeTag =
+              verdict.executionMode && verdict.executionMode !== "unspecified"
+                ? ` (${verdict.executionMode} mode)`
+                : "";
+            gateNote = `\n\nℹ️ WORKFLOW GATE [PLAN APPROVED${modeTag}]: User approved implementation via ask_user — code edits unlocked (ensure you are on a feature branch/worktree before editing code).`;
+          } else if (verdict.intent === "approve_design_only") {
+            gateNote =
+              "\n\nℹ️ WORKFLOW GATE [DESIGN APPROVED]: Proceed to writing `docs/plans/*-plan.md`; code edits stay locked until plan approval.";
+          } else if (verdict.intent === "revise") {
+            gateNote =
+              "\n\nℹ️ WORKFLOW GATE [REVISION REQUESTED]: Update design/plan docs per user feedback and wait for approval — code edits remain locked.";
+          }
+        }
+      }
+
       return {
-        content: [{ type: "text", text: `User selected: ${answer}` }],
+        content: [{ type: "text", text: `User selected: ${answer}${gateNote}` }],
         details: { question, answer },
       };
     },
@@ -2575,18 +2735,64 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       return;
     }
 
+    // Stage 3b: Agent stopped with unverified code edits -> prompt before leaving broken/untested
+    if (
+      gate.state.planApproved &&
+      gate.state.codeEdited &&
+      !gate.state.verified &&
+      gate.state.triage?.verifyMethod !== "none_docs" &&
+      !gate.state.completionPrompted
+    ) {
+      gate.state.completionPrompted = true;
+      persistAndSync(ctx);
+      const runOpt = "Run verification tests now (Recommended)";
+      const leaveOpt = "Leave unverified for now";
+      const picked = await ctx.ui.select(
+        "Code was modified, but verification tests have not passed yet — What next?",
+        [runOpt, leaveOpt],
+      );
+      if (picked === runOpt) {
+        const cmd = gate.state.triage?.testCommand || "the repo test suite";
+        ctx.ui.setEditorText?.(`Run \`${cmd}\` via bash to verify all edits pass with 0 failures.`);
+        ctx.ui.notify?.("Press Enter to run verification tests.", "info");
+      }
+      return;
+    }
+
     if (gate.state.planApproved) return;
 
-    // Stage 2: Implementation plan saved -> ask how to execute (Subagent-Driven vs Direct vs Revise)
+    // Stage 2: Implementation plan saved -> ask Micro-Critic #3 which execution strategy fits THIS plan!
     if (gate.state.artifacts.plan && !gate.state.planPrompted) {
       gate.state.planPrompted = true;
       persistAndSync(ctx);
-      const subagentOpt = "Subagent-Driven — fresh subagent per task + review (Recommended)";
-      const directOpt = "Execute directly in this session";
+
+      const { summary, taskCount } = summarizePlanFile(cwd, gate.state.artifacts.plan);
+      const strategy = await judgeExecutionStrategy(ctx, judgeConfig, {
+        planPath: gate.state.artifacts.plan,
+        planSummary: summary,
+        taskCount,
+      });
+
+      const subagentBase = "Subagent-Driven — fresh subagent per task + review";
+      const directBase = "Execute directly in this session";
+      const subagentOpt =
+        strategy.recommended === "subagent"
+          ? `${subagentBase} (Recommended — ${strategy.reason})`
+          : subagentBase;
+      const directOpt =
+        strategy.recommended === "direct"
+          ? `${directBase} (Recommended — ${strategy.reason})`
+          : directBase;
       const reviseOpt = "Revise plan first";
+
+      const orderedOpts =
+        strategy.recommended === "direct"
+          ? [directOpt, subagentOpt, reviseOpt]
+          : [subagentOpt, directOpt, reviseOpt];
+
       const picked = await ctx.ui.select(
         `Plan saved (${gate.state.artifacts.plan}) — How should we execute?`,
-        [subagentOpt, directOpt, reviseOpt],
+        orderedOpts,
       );
       if (picked === subagentOpt) {
         gate.state.brainstormApproved = true;
@@ -2739,11 +2945,16 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     if (toolName === "write" || toolName === "edit") {
       if (isError) return;
       const branch = gate.state.branchWarned ? null : getCurrentGitBranch(cwd);
+      const relForSnippet = toRepoRelative(String(input.path ?? ""), cwd);
+      const fileSnippet =
+        relForSnippet && isCodeFile(relForSnippet) && !isTestFile(relForSnippet)
+          ? readSnippet(cwd, relForSnippet, 25)
+          : undefined;
       const { changed, warnings, ambiguousUiCandidate } = gate.onFileMutated(
         String(input.path ?? ""),
         cwd,
         branch,
-        { hasNextOrNuxt: repoProfile.hasNextOrNuxt, learned: learnedProfile },
+        { hasNextOrNuxt: repoProfile.hasNextOrNuxt, learned: learnedProfile, fileSnippet },
       );
 
       if (ambiguousUiCandidate) {
@@ -2868,9 +3079,12 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         const mutatedFiles = diffRepoSnapshots(snapEntry.snapshot, afterSnap);
         const branch = gate.state.branchWarned ? null : getCurrentGitBranch(snapEntry.cwd);
         for (const rel of mutatedFiles) {
+          const fileSnippet =
+            isCodeFile(rel) && !isTestFile(rel) ? readSnippet(snapEntry.cwd, rel, 25) : undefined;
           const mut = gate.onFileMutated(rel, snapEntry.cwd, branch, {
             hasNextOrNuxt: repoProfile.hasNextOrNuxt,
             learned: learnedProfile,
+            fileSnippet,
           });
           if (mut.changed) stateChanged = true;
           if (mut.ambiguousUiCandidate) {
