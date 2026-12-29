@@ -18,6 +18,7 @@ Apply these overrides whenever running `deep-research` inside Pi so it stays lea
 - **Never dump raw fetched pages into the main session.** Use `get_search_content({ responseId, findText })` or `ctx_index`/`ctx_search` on large pages, OR delegate multi-source collection to parallel `researcher` subagents that return compact, cited structured notes (≤ 600 words each) + write evidence entries to disk.
 - Keep `deep-research` reference files progressive: read only `reference/methodology.md` and `reference/report-assembly.md` as needed; skip `reference/html-generation.md` and `reference/continuation.md` unless explicitly requested or >18K words.
 - **Superpowers coexistence:** Deep research is not a coding phase. Never write research artifacts to `docs/plans/`, never call `plan_tracker`, and do not trigger TDD/worktree flows.
+- **No unsolicited local benchmarks or heavy installs:** Stay focused on web/document research and synthesis — do NOT create virtualenvs, install databases/packages, or run multi-minute local benchmark scripts unless the user explicitly asked for empirical benchmarking. Move promptly to writing `REPORT.md`, sidecars, and `AGENT_REFERENCE.md` once sources are gathered.
 
 ## 3. Output Location & Formats
 - **Directory:**
@@ -28,7 +29,7 @@ Apply these overrides whenever running `deep-research` inside Pi so it stays lea
   2. `AGENT_REFERENCE.md` — **Automatically generated** right after `REPORT.md` passes validation (Phase 8B below).
   3. `sources.jsonl`, `evidence.jsonl`, `claims.jsonl`, `run_manifest.json` — Evidence trail.
 - **HTML / PDF:** Skip auto-generating/auto-opening HTML and PDF unless the user explicitly asks for HTML/PDF.
-- **Validation:** Run the bundled stdlib Python checks (`validate_report.py`, `verify_citations.py`) via `bash` (resolving scripts from `~/.agents/skills/deep-research/scripts/`) before declaring done.
+- **Validation:** Run the bundled stdlib Python checks (`validate_report.py`, `verify_citations.py`) via `bash` (resolving scripts from the `deep-research` skill's `<location>` directory) before declaring done.
 
 ## 4. Phase 8B — Automatic Bot/Agent Reference (`AGENT_REFERENCE.md`)
 Immediately after `REPORT.md` is validated, **automatically** produce `AGENT_REFERENCE.md` in the same directory (delegate to `subagent({ agent: "researcher", ... })` or distill directly if context is still small).

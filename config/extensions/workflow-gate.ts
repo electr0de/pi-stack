@@ -66,6 +66,7 @@ const SKILL_TO_PHASE: Record<string, Phase> = {
 };
 
 const REVIEWER_AGENTS = new Set(["red-team", "code-reviewer", "spec-reviewer"]);
+const READ_ONLY_SUBAGENTS = new Set(["researcher", "red-team", "code-reviewer", "spec-reviewer"]);
 
 // Anchored to command position (after splitting compound commands & stripping env prefixes)
 const TEST_COMMAND_HEAD_PATTERNS: RegExp[] = [
@@ -1210,6 +1211,50 @@ export class WorkflowGate {
           gate: "ui",
           reason: `⚠️ WORKFLOW GATE [UI VERIFY REQUIRED]: Blocked \`${gateAction}\` after UI/HTML/CSS/Canvas edits without browser verification. Call browser_tools({ enabled: true }) and visually inspect via chrome_navigate + chrome_snapshot/chrome_execute_js first.`,
         };
+      }
+    }
+
+    if (toolName === "subagent") {
+      const requested: string[] = [];
+      if (typeof input.agent === "string") requested.push(input.agent);
+      if (Array.isArray(input.tasks)) {
+        for (const t of input.tasks) {
+          if (t && typeof (t as any).agent === "string") requested.push((t as any).agent);
+        }
+      }
+      if (Array.isArray(input.chain)) {
+        for (const c of input.chain) {
+          if (c && typeof (c as any).agent === "string") requested.push((c as any).agent);
+        }
+      }
+      const mutating = requested.filter((a) => !READ_ONLY_SUBAGENTS.has(a));
+      if (mutating.length > 0) {
+        const awaitingApproval =
+          (this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending") &&
+          !this.state.brainstormApproved &&
+          !this.state.trivialBypass;
+        if (awaitingApproval) {
+          return {
+            gate: "approval",
+            reason:
+              `⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Dispatching mutating subagent (${mutating.join(", ")}) is locked until the user replies to approve your brainstorm approach. ` +
+              "STOP delegating implementation now — present your 2–3 approaches with trade-offs and wait for the user's reply.",
+          };
+        }
+        const noThinkingYet =
+          this.state.phases.brainstorm === "pending" &&
+          this.state.phases.plan === "pending" &&
+          !this.state.testFileTouched &&
+          !this.state.redRunObserved &&
+          !this.state.trivialBypass;
+        if (noThinkingYet) {
+          return {
+            gate: "brainstorm",
+            reason:
+              `⚠️ WORKFLOW GATE [BRAINSTORM REQUIRED]: Dispatching mutating subagent (${mutating.join(", ")}) blocked because brainstorm has not started. ` +
+              "Read the `brainstorming` skill (exact <location> from <available_skills>), present 2–3 approaches with trade-offs, and wait for user approval first. (Read-only `researcher` subagents are allowed during Recon.)",
+          };
+        }
       }
     }
 
