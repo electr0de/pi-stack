@@ -108,6 +108,15 @@ You can also change this live inside Pi without editing JSON:
 | `/security-review [full\|cancel]` | Run multi-agent security audit |
 | `/skill:deep-research` / `/skill:impeccable` | Force-load research or UI design skills |
 
+## Health Check
+
+```bash
+./healthcheck.sh                # full read-only check (tools, PATH, packages, extensions, critic, degoog)
+./healthcheck.sh --live-search  # also run a live search query against degoog
+./healthcheck.sh --offline      # skip network checks (OpenRouter key & degoog HTTP probes)
+./healthcheck.sh --json         # machine-readable JSON output
+```
+
 ## Updating
 
 ```bash
