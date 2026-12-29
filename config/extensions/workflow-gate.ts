@@ -2,16 +2,49 @@ import { execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  discoverRepoProfile,
+  getAgentDir,
+  getRepoStorageDir,
+  getWorktreeStatePath,
+  isNoOpCommand,
+  isReadOnlyAgent,
+  loadLearnedProfile,
+  saveLearnedProfile,
+  clearLearnedProfile,
+  type LearnedRepoProfile,
+  type RepoProfile,
+} from "./lib/repo-profile.ts";
+import {
+  judgeCustomTestCommand,
+  judgeTriageDecision,
+  judgeUiFile,
+  loadJudgeConfig,
+  saveJudgeConfig,
+  resolveCriticCandidates,
+  type CriticMode,
+  type DecisionJudgeConfig,
+  type TriageDecisionInput,
+} from "./lib/decision-judge.ts";
 
 export const PHASES = ["brainstorm", "plan", "execute", "verify", "review", "finish"] as const;
 export type Phase = (typeof PHASES)[number];
 export type PhaseStatus = "pending" | "active" | "complete";
+export type TaskKind = TriageDecisionInput["kind"];
+
+export interface TriageRecord extends TriageDecisionInput {
+  decidedAt: string;
+  judgeModel?: string;
+  judgeReason?: string;
+}
 
 export interface WorkflowGateState {
   version: 1;
   phases: Record<Phase, PhaseStatus>;
   currentPhase: Phase | null;
   artifacts: Partial<Record<Phase, string>>;
+  triage?: TriageRecord;
+  editedSourceFiles: string[];
   codeEdited: boolean;
   uiEdited: boolean;
   verified: boolean;
@@ -39,11 +72,12 @@ const CODE_EXTS = new Set([
   ".html", ".css", ".scss", ".less",
 ]);
 
-const UI_EXTS = new Set([".html", ".css", ".scss", ".less", ".jsx", ".tsx", ".vue", ".svelte"]);
+const MARKUP_UI_EXTS = new Set([".html", ".css", ".scss", ".less", ".jsx", ".tsx", ".vue", ".svelte"]);
 
 const CONFIG_BASENAMES = new Set([
   "package.json",
   "makefile",
+  "justfile",
   "dockerfile",
   "cargo.toml",
   "pyproject.toml",
@@ -66,21 +100,24 @@ const SKILL_TO_PHASE: Record<string, Phase> = {
 };
 
 const REVIEWER_AGENTS = new Set(["red-team", "code-reviewer", "spec-reviewer"]);
-const READ_ONLY_SUBAGENTS = new Set(["researcher", "red-team", "code-reviewer", "spec-reviewer"]);
 
-// Anchored to command position (after splitting compound commands & stripping env prefixes)
+// Universal baseline test runner patterns (supplemented dynamically by Layer 1 manifest discovery,
+// triage.testCommand, cached ~/.pi/agent/workflow-gate/<repo-id>/profile.json, and Tier-2 Decision Judge)
 const TEST_COMMAND_HEAD_PATTERNS: RegExp[] = [
-  /^(?:\S*\/)?(?:npm|pnpm|yarn|bun)\s+(?:-r\s+)?(?:run\s+)?test(?:\s|$)/i,
+  /^(?:\S*\/)?(?:npm|pnpm|yarn|bun)\s+(?:-r\s+)?(?:run\s+)?test(?::[a-z0-9_-]+)?(?:\s|$)/i,
   /^(?:\S*\/)?(?:npx|pnpm\s+exec|bunx)\s+(?:vitest|jest|mocha|ava|playwright|cypress)(?:\s|$)/i,
-  /^(?:\S*\/)?(?:vitest|jest|pytest|rspec|phpunit|ctest|bats)(?:\s|$)/i,
+  /^(?:\S*\/)?(?:vitest|jest|pytest|rspec|phpunit|ctest|bats|tox|nox)(?:\s|$)/i,
   /^(?:\S*\/)?python3?(?:\.\d+)?\s+-m\s+(?:unittest|pytest)(?:\s|$)/i,
+  /^(?:\S*\/)?python3?(?:\.\d+)?\s+manage\.py\s+test(?:\s|$)/i,
   /^(?:\S*\/)?go\s+test(?:\s|$)/i,
   /^(?:\S*\/)?cargo\s+test(?:\s|$)/i,
   /^(?:\S*\/)?dotnet\s+test(?:\s|$)/i,
   /^(?:\S*\/)?(?:mvn|gradle|\.\/gradlew)\s+test(?:\s|$)/i,
   /^(?:\S*\/)?mix\s+test(?:\s|$)/i,
   /^(?:\S*\/)?zig\s+build\s+test(?:\s|$)/i,
-  /^(?:\S*\/)?make\s+test(?:\s|$)/i,
+  /^(?:\S*\/)?(?:make|just|task)\s+(?:test|check)[a-z0-9_-]*(?:\s|$)/i,
+  /^(?:\S*\/)?(?:flutter|dart|swift|bazel|composer|rails|rake)\s+test(?:\s|$)/i,
+  /^(?:\S*\/)?php\s+artisan\s+test(?:\s|$)/i,
   /^(?:\S*\/)?node\s+(?:--[a-z0-9-]+\s+)*--test(?:\s|$)/i,
   /^(?:\S*\/)?node\s+(?:--[a-z0-9-]+\s+)*(?:[^\s;|&]*\/)?tests?\/[^\s;|&]+\.(?:m?js|cjs|ts)(?:\s|$)/i,
   /^(?:\S*\/)?node\s+(?:--[a-z0-9-]+\s+)*[^\s;|&]*\.test\.(?:m?js|cjs|ts)(?:\s|$)/i,
@@ -90,8 +127,6 @@ const TEST_COMMAND_HEAD_PATTERNS: RegExp[] = [
 const NON_EXEC_TEST_FLAGS =
   /(?:^|\s)(?:--version|-V|--help|-h|--collect-only|--list-?tests|--dry-run)(?:\s|$)/;
 
-// Summary-line failure patterns used when output is piped, chained (|| true / ; true), or exitCode is absent
-// (never matches Rust's "16 passed; 0 failed" or benign test names like "3 failed login attempts").
 const PIPED_FAIL_PATTERNS: RegExp[] = [
   /\btest result:\s*FAILED\b/i,
   /^FAILED\s*\(/m,
@@ -108,7 +143,6 @@ const PIPED_FAIL_PATTERNS: RegExp[] = [
   /^AssertionError(?:\s*\[[^\]]+\])?:/m,
 ];
 
-// Positive pass summary patterns required ONLY when exit code is non-authoritative (piped / `|| true` / absent)
 const PIPED_PASS_PATTERNS: RegExp[] = [
   /\b[1-9]\d*\s+(?:passed|passing)\b/i,
   /\b[1-9]\d*\s+assertions?\s+passed\b/i,
@@ -133,6 +167,7 @@ export function createInitialState(): WorkflowGateState {
     },
     currentPhase: null,
     artifacts: {},
+    editedSourceFiles: [],
     codeEdited: false,
     uiEdited: false,
     verified: false,
@@ -184,6 +219,30 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
     }
   }
 
+  if (obj.triage && typeof obj.triage === "object" && !Array.isArray(obj.triage)) {
+    const t = obj.triage as Record<string, unknown>;
+    if (typeof t.kind === "string" && typeof t.needsBrainstorm === "boolean") {
+      base.triage = {
+        kind: t.kind as TaskKind,
+        needsBrainstorm: Boolean(t.needsBrainstorm),
+        needsBrowserVerify: Boolean(t.needsBrowserVerify),
+        needsRedTeam: Boolean(t.needsRedTeam),
+        skillsToLoad: Array.isArray(t.skillsToLoad) ? t.skillsToLoad.filter((x): x is string => typeof x === "string") : [],
+        testCommand: typeof t.testCommand === "string" ? t.testCommand : null,
+        verifyMethod: (t.verifyMethod as any) || "tests",
+        libraryCheck: typeof t.libraryCheck === "string" ? t.libraryCheck : "",
+        reason: typeof t.reason === "string" ? t.reason : "",
+        decidedAt: typeof t.decidedAt === "string" ? t.decidedAt : new Date().toISOString(),
+        judgeModel: typeof t.judgeModel === "string" ? t.judgeModel : undefined,
+        judgeReason: typeof t.judgeReason === "string" ? t.judgeReason : undefined,
+      };
+    }
+  }
+
+  if (Array.isArray(obj.editedSourceFiles)) {
+    base.editedSourceFiles = [...new Set(obj.editedSourceFiles.filter((x): x is string => typeof x === "string"))];
+  }
+
   const boolField = (k: keyof WorkflowGateState) => {
     if (typeof obj[k] === "boolean") (base as any)[k] = obj[k];
   };
@@ -199,7 +258,7 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
   boolField("branchWarned");
   boolField("brainstormApproved");
   boolField("trivialBypass");
-  // Backward compatibility: older v1 state files already past brainstorm default to approved
+
   if (
     typeof obj.brainstormApproved !== "boolean" &&
     (base.codeEdited || base.phases.execute !== "pending" || base.phases.plan !== "pending")
@@ -228,10 +287,6 @@ export function normalizeToolPath(raw: unknown): string {
   return raw.trim().replace(/^@/, "");
 }
 
-/**
- * Resolves a tool path (relative or absolute) into a repo-relative forward-slash path,
- * or returns null if the path lives outside `cwd`.
- */
 export function toRepoRelative(rawPath: string, cwd: string): string | null {
   const cleaned = normalizeToolPath(rawPath);
   if (!cleaned) return null;
@@ -281,17 +336,20 @@ export function isCodeFile(relPath: string): boolean {
   return CODE_EXTS.has(ext);
 }
 
-export function isUiFile(relPath: string): boolean {
+export function isUiFile(relPath: string, hasNextOrNuxt = false): boolean {
   const lower = relPath.toLowerCase();
-  if (UI_EXTS.has(path.extname(lower))) return true;
   if (isTestFile(lower)) return false;
+  // Server-side API routes (Next.js / Nuxt / SvelteKit) are NEVER browser UI
+  if (/(^|\/)(?:pages|app)\/api\//.test(lower) || /(^|\/)server\/api\//.test(lower)) {
+    return false;
+  }
+  if (hasNextOrNuxt && /(^|\/)server\//.test(lower)) {
+    return false;
+  }
+  if (MARKUP_UI_EXTS.has(path.extname(lower))) return true;
   return /(^|\/)(?:public|static|frontend|components|pages|views)\/.*\.(?:m?js|ts)$/i.test(lower);
 }
 
-/**
- * Splits a shell command line into top-level command segments (outside single/double quotes)
- * on `&&`, `||`, `;`, and newlines, and strips leading `env` / `KEY=VAL` assignments.
- */
 function splitCommandSegments(command: string): string[] {
   const segments: string[] = [];
   let cur = "";
@@ -330,7 +388,6 @@ function splitCommandSegments(command: string): string[] {
         i += 1;
         continue;
       }
-      // Split on unquoted background '&' (excluding redirections like `>&`, `&>`, `2>&1`)
       if (ch === "&" && prev !== ">" && next !== ">") {
         if (cur.trim()) segments.push(cur.trim());
         cur = "";
@@ -347,7 +404,6 @@ function splitCommandSegments(command: string): string[] {
   if (cur.trim()) segments.push(cur.trim());
 
   return segments.map((seg) => {
-    // Strip leading/trailing subshell parens, `env`, inline `VAR=VALUE`, and runner wrappers
     let s = seg.replace(/^\(\s*/, "").replace(/\s*\)+$/, "");
     while (true) {
       let next = s
@@ -376,9 +432,6 @@ function splitCommandSegments(command: string): string[] {
   });
 }
 
-/**
- * Returns the first pipeline stage of a segment (before unquoted `|`).
- */
 function firstPipeStage(segment: string): { stage: string; piped: boolean } {
   let inSingle = false;
   let inDouble = false;
@@ -416,7 +469,6 @@ export function isExitCodeAuthoritative(command: string): boolean {
   if (segments.length === 1) {
     return !firstPipeStage(segments[0]).piped;
   }
-  // Allow `cd <dir> && <single-test-cmd>` (pure && chain with no pipes/semicolons/or)
   if (segments.length === 2 && /^cd\s+\S+/.test(segments[0])) {
     return !firstPipeStage(segments[1]).piped;
   }
@@ -468,13 +520,48 @@ export function sanitizeCommandSummary(command: string): string {
   return redacted.slice(0, 120);
 }
 
-export function isTestCommand(command: string): boolean {
+function matchesCustomTestCommand(unquotedSegment: string, knownCommands: readonly string[]): boolean {
+  if (!unquotedSegment || knownCommands.length === 0) return false;
+  const segNorm = unquotedSegment.replace(/\s+/g, " ").trim().toLowerCase();
+  for (const known of knownCommands) {
+    const k = known.replace(/\s+/g, " ").trim().toLowerCase();
+    if (!k || isNoOpCommand(k)) continue;
+    if (segNorm === k || segNorm.startsWith(k + " ")) return true;
+    if (
+      segNorm === "bash " + k ||
+      segNorm.startsWith("bash " + k + " ") ||
+      segNorm === "sh " + k ||
+      segNorm.startsWith("sh " + k + " ")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasUnquotedOrFallback(command: string): boolean {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (escaped) { escaped = false; continue; }
+    if (ch === "\\" && !inSingle) { escaped = true; continue; }
+    if (ch === "'" && !inDouble) { inSingle = !inSingle; continue; }
+    if (ch === '"' && !inSingle) { inDouble = !inDouble; continue; }
+    if (!inSingle && !inDouble && ch === "|" && command[i + 1] === "|") return true;
+  }
+  return false;
+}
+
+export function isTestCommand(command: string, extraKnownCommands: readonly string[] = []): boolean {
   const segments = splitCommandSegments(String(command || ""));
   for (const seg of segments) {
     const { stage } = firstPipeStage(seg);
     if (!stage) continue;
     const unquoted = stripQuotesAndComments(stage);
     if (!unquoted || NON_EXEC_TEST_FLAGS.test(unquoted)) continue;
+    if (matchesCustomTestCommand(unquoted, extraKnownCommands)) return true;
     if (TEST_COMMAND_HEAD_PATTERNS.some((re) => re.test(unquoted))) {
       return true;
     }
@@ -490,13 +577,8 @@ export function isPassingTestResult(
 ): boolean {
   if (isError) return false;
   if (typeof exitCode === "number" && exitCode !== 0) return false;
-
-  // When the command is a single unpiped, unchained command with exitCode === 0,
-  // trust the runner's exit code so benign test titles ("3 failed login attempts") never deadlock.
   if (exitCode === 0 && authoritativeExit) return true;
 
-  // Fail-closed when piped (`| head`/`| tail`), chained (`|| true`), or exitCode is absent:
-  // require non-empty output, zero failure summary markers, AND explicit positive pass evidence.
   const trimmed = String(output || "").trim();
   if (!trimmed) return false;
   for (const re of PIPED_FAIL_PATTERNS) {
@@ -521,9 +603,6 @@ export function parseSkillFromReadPath(rawPath: string): string | null {
   return match ? match[1].toLowerCase() : null;
 }
 
-/**
- * Strips Markdown fenced code blocks (``` and ~~~) so quoted format examples never count as verdicts.
- */
 function stripFencedCodeBlocks(text: string): string {
   const lines = text.split(/\r?\n/);
   const kept: string[] = [];
@@ -544,18 +623,11 @@ function stripFencedCodeBlocks(text: string): string {
   return kept.join("\n");
 }
 
-/**
- * Fail-closed review verdict parser:
- * - Strips fenced code blocks and ignores `>` blockquotes
- * - Evaluates standalone Verdict lines and requires NO contradicting blocker trailer after PASS
- * - Returns "pass" ONLY on exitCode 0 + explicit standalone positive verdict
- */
 export function classifyReviewVerdict(text: string, exitCode?: number): "pass" | "block" {
   if (typeof exitCode === "number" && exitCode !== 0) return "block";
   const body = stripFencedCodeBlocks(String(text || "")).trim();
   if (!body) return "block";
 
-  // Match standalone Verdict lines (disallow `>` blockquotes so quoted examples never count)
   const lineRe =
     /^\s*(?:#{1,6}\s+|[-*]\s+)*[*`_]*Verdict[*`_]*\s*(?::|—|-)\s*(?:\r?\n\s*)?([^\n]+)/gim;
 
@@ -577,15 +649,12 @@ export function classifyReviewVerdict(text: string, exitCode?: number): "pass" |
     return "block";
   }
 
-  // Positive verdict must be standalone (no trailing disqualifying caveats on same line)
   if (
     !/^[*`"'_\s]*(?:PASS(?:ED)?|APPROVE(?:D)?|MATCH|LGTM|SHIP)[*`"'_.\s!]*$/i.test(lastMatch.value)
   ) {
     return "block";
   }
 
-  // Reject contradicting blocker trailers on subsequent lines after `Verdict: PASS`
-  // (ignoring explicit same-line zero-count phrases like "No CRITICAL, HIGH, or MEDIUM findings" or "no blocking issues")
   const trailer = body.slice(lastMatch.endIndex).trim();
   if (trailer) {
     const scrubbed = trailer.replace(
@@ -698,7 +767,6 @@ export function isRepoFileWriteBash(command: string): boolean {
   const raw = String(command || "");
   if (!raw.trim()) return false;
 
-  // Scan outside single/double quotes for output redirections (`>`, `>>`, `&>`) and build quote-stripped view
   let unquoted = "";
   let inSingle = false;
   let inDouble = false;
@@ -729,7 +797,6 @@ export function isRepoFileWriteBash(command: string): boolean {
 
     if (ch === ">") {
       const nextCh = raw[i + 1] ?? "";
-      // Ignore fd duplication like `2>&1`, `>&2`, `>&-`
       if (nextCh === "&") {
         i += 1;
         unquoted += " ";
@@ -746,7 +813,6 @@ export function isRepoFileWriteBash(command: string): boolean {
     unquoted += ch;
   }
 
-  // Check `tee` arguments across every top-level command/pipeline segment
   const segs = splitCommandSegments(raw);
   for (const seg of segs) {
     const parts: string[] = [];
@@ -788,7 +854,6 @@ export function isRepoFileWriteBash(command: string): boolean {
   if (/\bperl\s+-[a-zA-Z]*i\b/.test(unquoted)) return true;
   if (/(?:^|[;&|])\s*(?:git\s+apply|patch)\b/.test(unquoted)) return true;
 
-  // Catch inline interpreter writes (`python3 -c "...open(...,'w')..."`, `node -e "...writeFileSync..."`)
   if (
     /(?:^|[;&|\s])(?:\S*\/)?(?:python3?(?:\.\d+)?|node|ruby|perl)\s+(?:-[a-zA-Z]+\s+)*-[ce]\b/.test(
       unquoted,
@@ -809,17 +874,73 @@ export class WorkflowGate {
   }
 
   isActive(): boolean {
-    return this.state.currentPhase !== null || this.state.codeEdited;
+    return this.state.currentPhase !== null || this.state.codeEdited || Boolean(this.state.triage);
   }
 
   reset(): void {
     this.state = createInitialState();
   }
 
-  /**
-   * Move forward to `target` without ever resetting earlier completed phases.
-   * Completes the immediately previous active phase when advancing forward.
-   */
+  getKnownTestCommands(repoProfile?: RepoProfile, learned?: LearnedRepoProfile): string[] {
+    const cmds: string[] = [];
+    const add = (c?: string | null) => {
+      if (c && !isNoOpCommand(c) && !cmds.includes(c)) cmds.push(c);
+    };
+    // Only trust manifest-discovered and judge/user-verified cached commands directly;
+    // unverified custom triage.testCommand values must be validated by judgeCustomTestCommand on real execution!
+    for (const c of repoProfile?.discoveredTestCommands || []) add(c);
+    for (const c of learned?.verifiedTestCommands || []) add(c);
+    const declared = this.state.triage?.testCommand;
+    if (declared && isTestCommand(declared, cmds)) add(declared);
+    return cmds;
+  }
+
+  applyTriageDecision(
+    decision: TriageDecisionInput,
+    meta?: { judgeModel?: string; judgeReason?: string },
+  ): { ok: true } | { ok: false; reason: string } {
+    const prev = this.state.triage;
+    // Prevent re_triage downgrades once awaiting approval or once code has been edited!
+    if (this.isAwaitingApproval() && !decision.needsBrainstorm) {
+      return {
+        ok: false,
+        reason:
+          "Cannot downgrade an active [AWAITING APPROVAL] session to needsBrainstorm=false via re_triage. Present your approaches and wait for the user's reply.",
+      };
+    }
+    const effective: TriageDecisionInput = { ...decision };
+    if (this.state.codeEdited && prev) {
+      if (prev.needsRedTeam) effective.needsRedTeam = true;
+      if (prev.needsBrowserVerify) effective.needsBrowserVerify = true;
+      if (prev.verifyMethod !== "none_docs" && effective.verifyMethod === "none_docs") {
+        effective.verifyMethod = prev.verifyMethod;
+      }
+    }
+
+    this.state.triage = {
+      ...effective,
+      decidedAt: new Date().toISOString(),
+      judgeModel: meta?.judgeModel,
+      judgeReason: meta?.judgeReason,
+    };
+
+    if (effective.needsBrowserVerify) {
+      this.state.uiEdited = true;
+    }
+
+    if (effective.needsBrainstorm) {
+      this.advanceForward("brainstorm", false);
+    } else if (!this.isAwaitingApproval()) {
+      this.state.brainstormApproved = true;
+      if (effective.kind === "bugfix") {
+        this.advanceForward("brainstorm", true);
+      } else if (effective.kind === "trivial_fix" || effective.kind === "chore_config") {
+        this.advanceForward("execute", false);
+      }
+    }
+    return { ok: true };
+  }
+
   advanceForward(target: Phase, markTargetComplete = false): boolean {
     const targetIdx = PHASES.indexOf(target);
     const cur = this.state.currentPhase;
@@ -827,7 +948,6 @@ export class WorkflowGate {
     let changed = false;
 
     if (cur && curIdx < targetIdx && this.state.phases[cur] === "active") {
-      // Never auto-complete verify or review without real evidence (verified/reviewed flags)
       const canAutoComplete =
         (cur !== "verify" || this.state.verified) &&
         (cur !== "review" || this.state.reviewed);
@@ -868,7 +988,6 @@ export class WorkflowGate {
     if (this.state.phases.finish === "complete" || this.state.phases.finish === "active") {
       this.state.phases.finish = "pending";
     }
-    // Keep currentPhase consistent so /workflow-next never gets stuck at finish after a post-finish edit
     if (
       this.state.currentPhase === null ||
       PHASES.indexOf(this.state.currentPhase) !== PHASES.indexOf("execute")
@@ -889,10 +1008,11 @@ export class WorkflowGate {
 
   onInput(text: string): boolean {
     let changed = false;
-    // A subsequent user turn after brainstorming/planning was already active counts as user approval/response
     if (
       !this.state.brainstormApproved &&
-      (this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending")
+      (this.state.phases.brainstorm !== "pending" ||
+        this.state.phases.plan !== "pending" ||
+        this.state.triage?.needsBrainstorm === true)
     ) {
       this.state.brainstormApproved = true;
       if (this.state.phases.brainstorm === "active") {
@@ -909,7 +1029,6 @@ export class WorkflowGate {
     }
     const phase = SKILL_TO_PHASE[skill];
     if (!phase) return changed;
-    // Only auto-approve systematic-debugging when starting a bug investigation (never as a backdoor after brainstorming!)
     if (skill === "systematic-debugging" && this.state.phases.brainstorm === "pending") {
       this.state.brainstormApproved = true;
     }
@@ -921,27 +1040,23 @@ export class WorkflowGate {
     if (!skill) return false;
     const phase = SKILL_TO_PHASE[skill];
     if (!phase) return false;
-    // Only auto-approve systematic-debugging when starting a bug investigation (never as a backdoor after brainstorming!)
     if (skill === "systematic-debugging" && this.state.phases.brainstorm === "pending") {
       this.state.brainstormApproved = true;
     }
     return this.advanceForward(phase, false);
   }
 
-  /**
-   * Handles write/edit tool calls. Returns optional warning text to inject.
-   */
   onFileMutated(
     rawPath: string,
     cwd: string,
     currentBranch?: string | null,
-  ): { changed: boolean; warnings: string[] } {
+    opts?: { hasNextOrNuxt?: boolean; learned?: LearnedRepoProfile },
+  ): { changed: boolean; warnings: string[]; ambiguousUiCandidate?: string } {
     const rel = toRepoRelative(rawPath, cwd);
     if (!rel) return { changed: false, warnings: [] };
 
     const warnings: string[] = [];
 
-    // Plan / design docs (works for BOTH relative and absolute paths inside cwd!)
     if (/^docs\/plans\/.+-design\.md$/i.test(rel)) {
       this.state.artifacts.brainstorm = rel;
       this.advanceForward("brainstorm", true);
@@ -955,18 +1070,16 @@ export class WorkflowGate {
 
     const codeFile = isCodeFile(rel);
     const configFile = !codeFile && isConfigFile(rel);
-    if (!codeFile && !configFile) return { changed: false, warnings };
+    if (!codeFile && !configFile) return { changed: false, warnings: [] };
 
     if (codeFile && isTestFile(rel)) {
       this.state.testFileTouched = true;
       this.state.codeEdited = true;
-      // Modifying tests arms/invalidates verify & review so test-only changes or weakened tests cannot bypass gates!
       this.invalidatePostExecutePhases();
       return { changed: true, warnings };
     }
 
     if (configFile) {
-      // Editing package.json / Makefile / Cargo.toml etc. invalidates verify & review without false TDD noise
       this.state.codeEdited = true;
       this.invalidatePostExecutePhases();
       return { changed: true, warnings };
@@ -974,14 +1087,34 @@ export class WorkflowGate {
 
     // Source code file mutated
     this.state.codeEdited = true;
-    if (isUiFile(rel)) {
+    if (!this.state.editedSourceFiles.includes(rel)) {
+      this.state.editedSourceFiles.push(rel);
+    }
+
+    let ambiguousUiCandidate: string | undefined;
+    const learnedNonUi = opts?.learned?.nonUiPaths || [];
+    const learnedUi = opts?.learned?.uiPaths || [];
+
+    if (learnedUi.includes(rel)) {
       this.state.uiEdited = true;
       this.state.browserVerified = false;
+    } else if (learnedNonUi.includes(rel)) {
+      // Explicitly verified non-browser file (e.g., email template / API route)
+    } else if (this.state.triage?.needsBrowserVerify === true) {
+      this.state.uiEdited = true;
+      this.state.browserVerified = false;
+    } else if (isUiFile(rel, Boolean(opts?.hasNextOrNuxt))) {
+      if (this.state.triage && this.state.triage.needsBrowserVerify === false) {
+        // Model said no browser verify, yet edited a markup/UI-looking file -> inspect via Tier-2 Decision Judge!
+        ambiguousUiCandidate = rel;
+      } else {
+        this.state.uiEdited = true;
+        this.state.browserVerified = false;
+      }
     }
 
     this.invalidatePostExecutePhases();
 
-    // One-time branch reminder when editing directly on main/master
     if (
       !this.state.branchWarned &&
       (currentBranch === "main" || currentBranch === "master")
@@ -992,15 +1125,20 @@ export class WorkflowGate {
       );
     }
 
-    // One-time TDD reminder when writing source code before any test file or test run
-    if (!this.state.tddWarned && !this.state.testFileTouched && !this.state.testRunSeen) {
+    if (
+      !this.state.tddWarned &&
+      !this.state.testFileTouched &&
+      !this.state.testRunSeen &&
+      this.state.triage?.verifyMethod !== "none_docs" &&
+      this.state.triage?.verifyMethod !== "browser_chrome"
+    ) {
       this.state.tddWarned = true;
       warnings.push(
         "⚠️ WORKFLOW GATE [TDD]: Source file modified before any test file or test run was observed. Write/run a failing test first for new behavior, or run covering tests for existing code.",
       );
     }
 
-    return { changed: true, warnings };
+    return { changed: true, warnings, ambiguousUiCandidate };
   }
 
   onPlanTracker(input: Record<string, unknown>, isError: boolean): boolean {
@@ -1012,7 +1150,6 @@ export class WorkflowGate {
       const hadCompleted = this.state.planCompletedIndices.length > 0;
       this.state.planTotalTasks = tasks.length;
       this.state.planCompletedIndices = [];
-      // Forward-only: never resets brainstorm/plan! Re-activates execute if a new task list starts after execute completed.
       if (tasks.length > 0 && (tasks.length !== prevTotal || hadCompleted) && this.state.phases.execute === "complete") {
         this.state.phases.execute = "active";
         this.state.currentPhase = "execute";
@@ -1045,16 +1182,49 @@ export class WorkflowGate {
     return false;
   }
 
+  buildPostVerifyNudges(): string[] {
+    const warnings: string[] = [];
+    if (!this.state.codeEdited) return warnings;
+
+    const needsUi = this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
+    if (needsUi && !this.state.browserVerified) {
+      warnings.push(
+        "ℹ️ WORKFLOW GATE [NEXT: UI VERIFY]: Browser UI changes detected. Verify rendered UI + 0 console errors via chrome_navigate + chrome_snapshot/chrome_execute_js before finishing (keep chrome_* active until session ends for cache hits).",
+      );
+    }
+
+    const needsReview = this.state.triage
+      ? this.state.triage.needsRedTeam
+      : this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending";
+    if (needsReview && !this.state.reviewed) {
+      warnings.push(
+        'ℹ️ WORKFLOW GATE [NEXT: RED-TEAM REVIEW]: Verification is green, review is still pending. Dispatch subagent({ agent: "red-team", task: "..." }) against your diff and callers before claiming done.',
+      );
+    }
+    return warnings;
+  }
+
+  markVerifiedByJudge(command: string): { changed: boolean; warnings: string[] } {
+    this.state.testRunSeen = true;
+    this.state.lastTestCommand = sanitizeCommandSummary(command);
+    this.state.verified = true;
+    this.advanceForward("verify", true);
+    return { changed: true, warnings: this.buildPostVerifyNudges() };
+  }
+
   onBashResult(
     command: string,
     output: string,
     isError: boolean,
     exitCode?: number,
-  ): { changed: boolean; warnings: string[] } {
+    extraKnownCommands: readonly string[] = [],
+  ): { changed: boolean; warnings: string[]; needsCustomTestJudge?: boolean } {
     const warnings: string[] = [];
     let changed = false;
 
-    if (isTestCommand(command)) {
+    const recognizedTest = isTestCommand(command, extraKnownCommands);
+    const hasFallbackChain = hasUnquotedOrFallback(command);
+    if (recognizedTest && !hasFallbackChain) {
       this.state.testRunSeen = true;
       this.state.lastTestCommand = sanitizeCommandSummary(command);
       const passed = isPassingTestResult(
@@ -1066,21 +1236,7 @@ export class WorkflowGate {
       if (passed) {
         this.state.verified = true;
         this.advanceForward("verify", true);
-        if (this.state.codeEdited) {
-          if (this.state.uiEdited && !this.state.browserVerified) {
-            warnings.push(
-              "ℹ️ WORKFLOW GATE [NEXT: UI VERIFY]: UI/Canvas files changed. Enable browser_tools({ enabled: true }) and verify rendered UI + 0 console errors via chrome_navigate + chrome_snapshot/chrome_execute_js, then disable browser_tools.",
-            );
-          }
-          if (
-            !this.state.reviewed &&
-            (this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending")
-          ) {
-            warnings.push(
-              'ℹ️ WORKFLOW GATE [NEXT: RED-TEAM REVIEW]: Tests are green, review is still pending. Dispatch subagent({ agent: "red-team", task: "..." }) against your diff and callers before claiming done.',
-            );
-          }
-        }
+        warnings.push(...this.buildPostVerifyNudges());
       } else {
         this.state.verified = false;
         this.state.redRunObserved = true;
@@ -1093,12 +1249,15 @@ export class WorkflowGate {
 
     const gateAction = detectGitGateAction(command);
     if (gateAction) {
-      if (this.state.codeEdited && !this.state.verified) {
+      const verifyNeeded = this.state.triage?.verifyMethod !== "none_docs";
+      if (verifyNeeded && this.state.codeEdited && !this.state.verified) {
         warnings.push(
-          `⚠️ WORKFLOW GATE [VERIFY]: Running \`${gateAction}\` with unverified edits. Run your test suite and observe 0 failures before finalizing.`,
+          `⚠️ WORKFLOW GATE [VERIFY]: Running \`${gateAction}\` with unverified edits. Run your test/verification suite and observe 0 failures before finalizing.`,
         );
       }
+      const reviewNeeded = this.state.triage ? this.state.triage.needsRedTeam : true;
       if (
+        reviewNeeded &&
         (gateAction === "merge" || gateAction === "pr" || gateAction === "push") &&
         this.state.codeEdited &&
         !this.state.reviewed
@@ -1107,20 +1266,31 @@ export class WorkflowGate {
           `⚠️ WORKFLOW GATE [REVIEW]: Running \`${gateAction}\` without a passing red-team / code-reviewer pass since the last edit. Dispatch subagent({ agent: "red-team", ... }) or run /ponytail-review first.`,
         );
       }
-      // Require explicit exitCode === 0 && !isError to mark finish complete
       if (
         (gateAction === "merge" || gateAction === "pr") &&
         !isError &&
         exitCode === 0 &&
         this.state.verified &&
-        this.state.reviewed
+        (!reviewNeeded || this.state.reviewed)
       ) {
         this.advanceForward("finish", true);
         changed = true;
       }
     }
 
-    return { changed, warnings };
+    // If unrecognized command exited 0 cleanly after edits (and isn't a no-op or git command),
+    // flag it so the extension can ask the Tier-2 Decision Judge whether it genuinely verified the code!
+    const needsCustomTestJudge =
+      !recognizedTest &&
+      !gateAction &&
+      !isError &&
+      exitCode === 0 &&
+      this.state.codeEdited &&
+      !this.state.verified &&
+      !isNoOpCommand(command) &&
+      !isRepoFileWriteBash(command);
+
+    return { changed, warnings, needsCustomTestJudge };
   }
 
   onBrowserToolResult(toolName: string, isError: boolean): boolean {
@@ -1131,85 +1301,149 @@ export class WorkflowGate {
       toolName === "chrome_execute_js"
     ) {
       this.state.browserVerified = true;
+      if (this.state.triage?.verifyMethod === "browser_chrome" && this.state.codeEdited) {
+        this.state.verified = true;
+        this.advanceForward("verify", true);
+      }
       return true;
     }
     return false;
+  }
+
+  private isAwaitingApproval(): boolean {
+    if (this.state.trivialBypass || this.state.brainstormApproved) return false;
+    if (this.state.triage?.needsBrainstorm === true) return true;
+    return this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending";
+  }
+
+  private needsInitialDecision(): boolean {
+    if (this.state.trivialBypass) return false;
+    return !this.state.triage;
   }
 
   checkToolCall(
     toolName: string,
     input: Record<string, unknown>,
     cwd: string,
-  ): { gate: "brainstorm" | "approval" | "verify" | "ui"; reason: string } | null {
+    opts?: { chromeAvailable?: boolean },
+  ): { gate: "triage" | "brainstorm" | "approval" | "scope_drift" | "verify" | "ui" | "tamper"; reason: string } | null {
     if (toolName === "write" || toolName === "edit") {
+      const rawPath = normalizeToolPath(input.path);
+      // Prevent self-tampering with workflow-gate config, storage, or extension code!
+      if (rawPath) {
+        const resolvedTarget = path.isAbsolute(rawPath)
+          ? path.resolve(rawPath)
+          : path.resolve(cwd, rawPath);
+        const agentDir = path.resolve(getAgentDir());
+        const protectedPaths = [
+          path.join(agentDir, "workflow-gate.json"),
+          path.join(agentDir, "workflow-gate"),
+          path.join(agentDir, "extensions", "workflow-gate.ts"),
+          path.join(agentDir, "extensions", "lib"),
+        ];
+        if (
+          protectedPaths.some(
+            (p) => resolvedTarget === p || resolvedTarget.startsWith(p + path.sep),
+          )
+        ) {
+          return {
+            gate: "tamper",
+            reason:
+              "⚠️ WORKFLOW GATE [PROTECTED CONFIG]: Direct edits to workflow-gate configuration, profiles, or extension code are blocked to prevent gate tampering. Use /workflow-critic, /workflow-profile, or /workflow-bypass instead.",
+          };
+        }
+      }
+
+      if (this.state.trivialBypass) return null;
+
       const rel = toRepoRelative(String(input.path ?? ""), cwd);
       if (!rel) return null;
-      if (rel.startsWith("docs/plans/") || !isCodeFile(rel)) {
+      if (rel.startsWith("docs/plans/") || (!isCodeFile(rel) && !isConfigFile(rel))) {
         return null;
       }
-      const awaitingApproval =
-        (this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending") &&
-        !this.state.brainstormApproved &&
-        !this.state.trivialBypass;
-      if (awaitingApproval) {
+
+      if (this.isAwaitingApproval()) {
         return {
           gate: "approval",
           reason:
-            "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Brainstorming/planning started in this turn, so code and test edits are locked until the user replies to approve your approach. " +
-            "STOP editing files now — present 2–3 concrete approaches with trade-offs (preferring small battle-tested libraries for parsers/evaluators/crypto/ML), your recommendation, and any clarifying questions, then wait for the user's reply. " +
-            "(Do not inspect workflow-gate.ts.)",
+            "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Brainstorming/planning is active, so code, config, and test edits are locked until the user replies to approve your approach. " +
+            "STOP editing files now — present 2–3 concrete approaches with trade-offs (preferring small battle-tested libraries for parsers/evaluators/crypto/ML), your recommendation, and any clarifying questions, then wait for the user's reply.",
         };
       }
-      if (isTestFile(rel)) {
-        return null;
-      }
-      const noThinkingYet =
-        this.state.phases.brainstorm === "pending" &&
-        this.state.phases.plan === "pending" &&
-        !this.state.testFileTouched &&
-        !this.state.redRunObserved &&
-        !this.state.trivialBypass;
-      if (noThinkingYet) {
+
+      if (this.needsInitialDecision()) {
         return {
-          gate: "brainstorm",
+          gate: "triage",
           reason:
-            "⚠️ WORKFLOW GATE [BRAINSTORM REQUIRED]: Source code edit blocked because brainstorm has not started. " +
-            "For any feature, multi-file, or architectural change, READ the `brainstorming` skill (exact <location> from <available_skills>), present 2–3 approaches with trade-offs (preferring battle-tested libraries for parsers/evaluators/crypto/ML), and wait for approval. " +
-            "For a bug investigation, READ `systematic-debugging` first. For a genuinely trivial 1-file fix, write/run a failing test file first (Red TDD). (Do not inspect workflow-gate.ts.)",
+            "⚠️ WORKFLOW GATE [DECISION REQUIRED]: Before editing code, config, or test files, call workflow_decision({ action: \"triage\", ... }) to declare the task kind (trivial_fix / bugfix / feature / ui_only / refactor / chore_config), required skills, test command, browser & red-team needs, and library check.",
         };
       }
+
+      // Block editing code files when triaged as research or none_docs (forces honest re_triage!)
+      if (
+        isCodeFile(rel) &&
+        (this.state.triage?.kind === "research" || this.state.triage?.verifyMethod === "none_docs")
+      ) {
+        return {
+          gate: "scope_drift",
+          reason:
+            `⚠️ WORKFLOW GATE [SCOPE DRIFT DETECTED]: You triaged this task as \`${this.state.triage?.kind}\` / \`${this.state.triage?.verifyMethod}\`, which does not cover editing code file \`${rel}\`. ` +
+            'Call workflow_decision({ action: "re_triage", ... }) with an engineering kind and real verification method first.',
+        };
+      }
+
+      // Scope-Drift Auto-Escalation: if model declared `trivial_fix` (`needsBrainstorm: false`, `needsRedTeam: false`),
+      // touching a 2nd distinct source file forces `re_triage`!
+      if (
+        isCodeFile(rel) &&
+        !isTestFile(rel) &&
+        this.state.triage?.kind === "trivial_fix" &&
+        this.state.editedSourceFiles.length >= 1 &&
+        !this.state.editedSourceFiles.includes(rel)
+      ) {
+        return {
+          gate: "scope_drift",
+          reason:
+            `⚠️ WORKFLOW GATE [SCOPE DRIFT DETECTED]: You triaged this task as \`trivial_fix\` (1 file) and already edited \`${this.state.editedSourceFiles[0]}\`, ` +
+            `but now want to edit a 2nd source file (\`${rel}\`). Call workflow_decision({ action: "re_triage", kind: "feature" | "bugfix" | "refactor", ... }) to reassess scope before editing.`,
+        };
+      }
+
       return null;
     }
 
+    if (this.state.trivialBypass) return null;
+
     if (toolName === "bash") {
       const command = String(input.command ?? "");
-      const awaitingApproval =
-        (this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending") &&
-        !this.state.brainstormApproved &&
-        !this.state.trivialBypass;
-      if (awaitingApproval && isRepoFileWriteBash(command)) {
+      if (this.isAwaitingApproval() && isRepoFileWriteBash(command)) {
         return {
           gate: "approval",
           reason:
             "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Writing repo files via bash is also locked until the user replies to approve your brainstorm approach. " +
-            "STOP editing files now — present your 2–3 approaches with trade-offs and wait for the user's reply.",
+            "Present your approaches with trade-offs and wait for the user's reply.",
         };
       }
       const gateAction = detectGitGateAction(command);
-      if (gateAction && this.state.codeEdited && !this.state.verified) {
+      const verifyNeeded = this.state.triage?.verifyMethod !== "none_docs";
+      if (gateAction && verifyNeeded && this.state.codeEdited && !this.state.verified) {
         return {
           gate: "verify",
-          reason: `⚠️ WORKFLOW GATE [VERIFY REQUIRED]: Blocked \`${gateAction}\` with unverified code edits. Run the test suite via native bash and observe 0 failures first.`,
+          reason: `⚠️ WORKFLOW GATE [VERIFY REQUIRED]: Blocked \`${gateAction}\` with unverified code edits. Run your test/verification command via native bash and observe 0 failures first.`,
         };
       }
+      const needsUi = this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
+      const chromeAvailable = opts?.chromeAvailable !== false;
       if (
         (gateAction === "commit" || gateAction === "merge" || gateAction === "push" || gateAction === "pr") &&
-        this.state.uiEdited &&
+        this.state.codeEdited &&
+        needsUi &&
+        chromeAvailable &&
         !this.state.browserVerified
       ) {
         return {
           gate: "ui",
-          reason: `⚠️ WORKFLOW GATE [UI VERIFY REQUIRED]: Blocked \`${gateAction}\` after UI/HTML/CSS/Canvas edits without browser verification. Call browser_tools({ enabled: true }) and visually inspect via chrome_navigate + chrome_snapshot/chrome_execute_js first.`,
+          reason: `⚠️ WORKFLOW GATE [UI VERIFY REQUIRED]: Blocked \`${gateAction}\` after browser UI edits without Chrome verification. Inspect rendered UI + 0 console errors via chrome_navigate + chrome_snapshot/chrome_execute_js first.`,
         };
       }
     }
@@ -1227,32 +1461,21 @@ export class WorkflowGate {
           if (c && typeof (c as any).agent === "string") requested.push((c as any).agent);
         }
       }
-      const mutating = requested.filter((a) => !READ_ONLY_SUBAGENTS.has(a));
+      const mutating = requested.filter((a) => !isReadOnlyAgent(a, cwd));
       if (mutating.length > 0) {
-        const awaitingApproval =
-          (this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending") &&
-          !this.state.brainstormApproved &&
-          !this.state.trivialBypass;
-        if (awaitingApproval) {
+        if (this.isAwaitingApproval()) {
           return {
             gate: "approval",
             reason:
               `⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Dispatching mutating subagent (${mutating.join(", ")}) is locked until the user replies to approve your brainstorm approach. ` +
-              "STOP delegating implementation now — present your 2–3 approaches with trade-offs and wait for the user's reply.",
+              "Present your 2–3 approaches with trade-offs and wait for the user's reply.",
           };
         }
-        const noThinkingYet =
-          this.state.phases.brainstorm === "pending" &&
-          this.state.phases.plan === "pending" &&
-          !this.state.testFileTouched &&
-          !this.state.redRunObserved &&
-          !this.state.trivialBypass;
-        if (noThinkingYet) {
+        if (this.needsInitialDecision()) {
           return {
-            gate: "brainstorm",
+            gate: "triage",
             reason:
-              `⚠️ WORKFLOW GATE [BRAINSTORM REQUIRED]: Dispatching mutating subagent (${mutating.join(", ")}) blocked because brainstorm has not started. ` +
-              "Read the `brainstorming` skill (exact <location> from <available_skills>), present 2–3 approaches with trade-offs, and wait for user approval first. (Read-only `researcher` subagents are allowed during Recon.)",
+              `⚠️ WORKFLOW GATE [DECISION REQUIRED]: Call workflow_decision({ action: "triage", ... }) before dispatching mutating subagent (${mutating.join(", ")}). (Read-only subagents like \`researcher\` are allowed during Recon.)`,
           };
         }
       }
@@ -1291,7 +1514,6 @@ export class WorkflowGate {
       if (reviewerResults.length === 0) {
         allPassed = false;
       } else {
-        // Conjunctive check: EVERY dispatched reviewer must exit 0 AND emit a passing verdict!
         for (const r of reviewerResults) {
           if (r?.exitCode !== 0) {
             allPassed = false;
@@ -1351,14 +1573,18 @@ export function formatPhaseStrip(state: WorkflowGateState): string {
     if (st === "active") return `[${phase}]`;
     return phase;
   });
+  const prefix = state.triage ? `${state.triage.kind} · ` : "";
   const flags: string[] = [];
   if (state.codeEdited) {
     flags.push(state.verified ? "tests:✓" : "tests:pending");
-    flags.push(state.reviewed ? "review:✓" : "review:pending");
-    if (state.uiEdited) flags.push(state.browserVerified ? "ui:✓" : "ui:pending");
+    const reviewNeeded = state.triage ? state.triage.needsRedTeam : true;
+    if (reviewNeeded) flags.push(state.reviewed ? "review:✓" : "review:pending");
+    if (state.uiEdited || state.triage?.needsBrowserVerify) {
+      flags.push(state.browserVerified ? "ui:✓" : "ui:pending");
+    }
   }
   const suffix = flags.length > 0 ? ` · ${flags.join(" ")}` : "";
-  return `${parts.join(" → ")}${suffix}`;
+  return `${prefix}${parts.join(" → ")}${suffix}`;
 }
 
 function getCurrentGitBranch(cwd: string): string | null {
@@ -1376,8 +1602,22 @@ function getCurrentGitBranch(cwd: string): string | null {
   }
 }
 
+function getGitDiffStat(cwd: string): string {
+  try {
+    return execSync("git diff --stat", {
+      cwd,
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1500,
+    })
+      .toString("utf8")
+      .trim();
+  } catch {
+    return "";
+  }
+}
+
 function stateFilePath(cwd: string): string {
-  return path.join(cwd, ".pi", "workflow-gate.json");
+  return getWorktreeStatePath(cwd);
 }
 
 export function loadState(cwd: string): WorkflowGateState | undefined {
@@ -1391,17 +1631,14 @@ export function loadState(cwd: string): WorkflowGateState | undefined {
 
 export function saveState(cwd: string, state: WorkflowGateState): void {
   try {
-    const hasGitOrPi =
-      fs.existsSync(path.join(cwd, ".git")) || fs.existsSync(path.join(cwd, ".pi"));
-    if (!hasGitOrPi) return;
     const target = stateFilePath(cwd);
     const dir = path.dirname(target);
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", "utf8");
+    fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
     fs.renameSync(tmp, target);
   } catch {
-    // Non-fatal on read-only workspaces.
+    // Non-fatal on read-only environments
   }
 }
 
@@ -1430,13 +1667,119 @@ function extractText(content: Array<{ type: string; text?: string }> | undefined
     .join("\n");
 }
 
+function activateChromeToolsOnce(pi: ExtensionAPI, ctx: any): { activated: boolean; total: number } {
+  const chromeTools = pi
+    .getAllTools()
+    .map((t) => t.name)
+    .filter((n) => n.startsWith("chrome_"));
+  if (chromeTools.length === 0) return { activated: false, total: 0 };
+  const active = pi.getActiveTools();
+  const activeSet = new Set(active);
+  const toAdd = chromeTools.filter((t) => !activeSet.has(t));
+  if (toAdd.length > 0) {
+    pi.setActiveTools([...active, ...toAdd]);
+  }
+  ctx?.ui?.setStatus?.("browser-tools", `browser: active (${chromeTools.length} tools, cache-pinned)`);
+  return { activated: toAdd.length > 0, total: chromeTools.length };
+}
+
+function readSnippet(cwd: string, relPath: string, maxLines = 20): string {
+  try {
+    const full = path.resolve(cwd, relPath);
+    const txt = fs.readFileSync(full, "utf8");
+    return txt.split(/\r?\n/).slice(0, maxLines).join("\n").slice(0, 1000);
+  } catch {
+    return "";
+  }
+}
+
+// Zero-dependency JSON Schema (compatible with TypeBox & Pi's ToolDefinition.parameters without external imports)
+const DECISION_PARAMS: any = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    action: {
+      type: "string",
+      enum: ["triage", "re_triage"],
+      description: "'triage' at task start before editing code; 're_triage' if scope expanded mid-task.",
+    },
+    kind: {
+      type: "string",
+      enum: ["trivial_fix", "bugfix", "feature", "ui_only", "research", "refactor", "chore_config"],
+      description: "Honest task category based on the prompt and repo.",
+    },
+    needsBrainstorm: {
+      type: "boolean",
+      description:
+        "true for features, UI redesigns, refactors, multi-file changes, or ambiguous specs; false for 1-file trivial fixes, clear bug investigations, or pure research.",
+    },
+    needsBrowserVerify: {
+      type: "boolean",
+      description:
+        "true if browser-rendered HTML/CSS/JS/Canvas UI is modified (pins Chrome tools ON once for the session); false for backend, API routes, CLI, ML, email templates, or research.",
+    },
+    needsRedTeam: {
+      type: "boolean",
+      description:
+        "true for non-trivial features, bugfixes, UI work, or refactors; false for trivial 1-file fixes, chores, or pure research.",
+    },
+    skillsToLoad: {
+      type: "array",
+      items: { type: "string" },
+      description:
+        "Relevant skills to read from <available_skills> (e.g., ['brainstorming', 'impeccable'], ['systematic-debugging'], ['deep-research', 'research-bridge'], or [] for trivial fixes).",
+    },
+    testCommand: {
+      anyOf: [{ type: "string" }, { type: "null" }],
+      description:
+        "Exact repo verification/test command to run via native bash (e.g., 'npm run test:unit', '.venv/bin/python -m pytest', './scripts/run_checks.sh'), or null for pure docs/research.",
+    },
+    verifyMethod: {
+      type: "string",
+      enum: ["tests", "browser_chrome", "manual_smoke", "none_docs"],
+      description: "Primary verification method for this task.",
+    },
+    libraryCheck: {
+      type: "string",
+      description:
+        "1-line check: either existing/small battle-tested library to use for non-trivial domains (parsers, eval, crypto, ML, cron) or 'none needed'.",
+    },
+    reason: {
+      type: "string",
+      description: "1 concise sentence justifying this triage decision.",
+    },
+  },
+  required: [
+    "action",
+    "kind",
+    "needsBrainstorm",
+    "needsBrowserVerify",
+    "needsRedTeam",
+    "skillsToLoad",
+    "testCommand",
+    "verifyMethod",
+    "libraryCheck",
+    "reason",
+  ],
+};
+
 export default function workflowGateExtension(pi: ExtensionAPI) {
   // Subagents (implementer, worker, red-team, etc.) stand down from the orchestrator's lifecycle
-  // and must never be deadlocked by workflow gates or clobber the orchestrator's .pi/workflow-gate.json.
-  if (process.env.PI_TDD_GUARD_VIOLATIONS_FILE) return;
+  // and must never be deadlocked by workflow gates or clobber orchestrator state.
+  if (process.env.PI_TDD_GUARD_VIOLATIONS_FILE || process.env.PI_WORKFLOW_GATE_DISABLED === "1") {
+    return;
+  }
 
   let cwd = process.cwd();
-  let gate = new WorkflowGate(loadState(cwd));
+  let repoProfile: RepoProfile = discoverRepoProfile(cwd);
+  let learnedProfile: LearnedRepoProfile = loadLearnedProfile(cwd, repoProfile.manifestFingerprint);
+  let judgeConfig: DecisionJudgeConfig = loadJudgeConfig();
+  let gate = new WorkflowGate();
+  let initialTaskPrompt = "";
+  let lastUserPrompt = "";
+
+  const hasChromeToolsInstalled = () =>
+    pi.getAllTools().some((t) => t.name.startsWith("chrome_"));
 
   const syncUi = (ctx: any) => {
     if (!ctx?.ui?.setStatus) return;
@@ -1455,42 +1798,219 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
   for (const ev of ["session_start", "session_switch"] as const) {
     pi.on(ev, async (_event, ctx) => {
       cwd = ctx?.cwd || process.cwd();
-      gate = new WorkflowGate(loadState(cwd));
+      repoProfile = discoverRepoProfile(cwd);
+      learnedProfile = loadLearnedProfile(cwd, repoProfile.manifestFingerprint);
+      judgeConfig = loadJudgeConfig();
+      const hasPriorEntries =
+        ev === "session_switch" ||
+        (typeof (ctx as any)?.sessionManager?.getEntries === "function" &&
+          ((ctx as any).sessionManager.getEntries() || []).length > 0);
+      if (hasPriorEntries) {
+        gate = new WorkflowGate(loadState(cwd));
+        if (gate.state.triage?.needsBrowserVerify) {
+          queueMicrotask(() => activateChromeToolsOnce(pi, ctx));
+        }
+      } else {
+        // Brand-new session: always start with clean workflow state (no stale carryover!)
+        gate = new WorkflowGate();
+        initialTaskPrompt = "";
+        lastUserPrompt = "";
+      }
       syncUi(ctx);
     });
   }
 
   pi.on("input", async (event, ctx) => {
-    // Ignore synthetic messages injected by extensions (e.g., Ponytail slash aliases)
     if ((event as any)?.source === "extension") return;
-    const text = String(event?.text ?? "");
+    const text = String(event?.text ?? "").trim();
+    if (text) {
+      if (!initialTaskPrompt) initialTaskPrompt = text;
+      lastUserPrompt = text;
+    }
     if (gate.onInput(text)) {
       persistAndSync(ctx);
     }
   });
 
+  pi.registerTool({
+    name: "workflow_decision",
+    label: "Workflow Decision",
+    description:
+      "Declare task triage (scope, skills, test command, browser & red-team needs, library check) before editing code or delegating implementation, or re-triage if scope expands. Auto-pins Chrome tools on UI tasks and returns tailored plugin guidance.",
+    promptSnippet:
+      "Declare task triage (kind, skills, testCommand, browser/red-team needs) before editing code",
+    promptGuidelines: [
+      "Before editing source code or dispatching mutating subagents, call workflow_decision({ action: 'triage', ... }) once to declare the task kind, skills, test command, browser/red-team needs, and library check.",
+    ],
+    parameters: DECISION_PARAMS,
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const decision: TriageDecisionInput = {
+        kind: params.kind,
+        needsBrainstorm: Boolean(params.needsBrainstorm),
+        needsBrowserVerify: Boolean(params.needsBrowserVerify),
+        needsRedTeam: Boolean(params.needsRedTeam),
+        skillsToLoad: Array.isArray(params.skillsToLoad) ? params.skillsToLoad : [],
+        testCommand: params.testCommand ? String(params.testCommand).trim() : null,
+        verifyMethod: params.verifyMethod,
+        libraryCheck: String(params.libraryCheck || "").trim(),
+        reason: String(params.reason || "").trim(),
+      };
+
+      // Reject no-op test commands deterministically
+      if (decision.testCommand && isNoOpCommand(decision.testCommand)) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `Rejected: \`${decision.testCommand}\` is a no-op / inspection command, not a real test or verification command. Provide the repo's real test command (discovered: ${repoProfile.discoveredTestCommands.slice(0, 5).join(", ") || "none"}) or set verifyMethod appropriately.`,
+            },
+          ],
+          details: { approved: false, reason: "no-op testCommand" },
+        };
+      }
+
+      const effectivePrompt =
+        initialTaskPrompt && lastUserPrompt && lastUserPrompt !== initialTaskPrompt
+          ? `${initialTaskPrompt}\n\nLatest follow-up: ${lastUserPrompt}`
+          : initialTaskPrompt || lastUserPrompt;
+
+      // Run Tier-2 Decision Model Judge on shortcuts (or always, per criticMode)
+      const judge = await judgeTriageDecision(ctx, judgeConfig, {
+        userPrompt: effectivePrompt,
+        repoSummary: repoProfile.summary,
+        agentsNotes: repoProfile.agentsNotesSummary,
+        hasFrontendMarkers: repoProfile.hasFrontendMarkers,
+        codeAlreadyEdited: gate.state.codeEdited,
+        decision,
+        signal,
+      });
+
+      const applyMonotonicOverrides = (ov?: TriageJudgeResult["overrides"]) => {
+        if (ov?.needsBrainstorm) decision.needsBrainstorm = true;
+        if (ov?.needsBrowserVerify) decision.needsBrowserVerify = true;
+        if (ov?.needsRedTeam) decision.needsRedTeam = true;
+      };
+
+      if (judge.invoked && !judge.approved) {
+        if (ctx?.hasUI && typeof ctx?.ui?.select === "function") {
+          const choice = await ctx.ui.select(
+            `Decision Judge (${judge.modelUsed || "critic"}) flagged shortcut: ${judge.reason}`,
+            ["Apply judge's safer workflow", "Override — accept model's shortcut"],
+          );
+          if (choice !== "Override — accept model's shortcut") {
+            if (judge.overrides) {
+              applyMonotonicOverrides(judge.overrides);
+            } else if (decision.kind !== "research") {
+              decision.needsBrainstorm = true;
+              decision.needsRedTeam = true;
+            }
+          }
+        } else {
+          if (judge.overrides) {
+            applyMonotonicOverrides(judge.overrides);
+          } else {
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text: `⚠️ WORKFLOW GATE [DECISION REJECTED by ${judge.modelUsed || "judge"}]: ${judge.reason}. Re-call workflow_decision with accurate needsBrainstorm / needsBrowserVerify / needsRedTeam / testCommand.`,
+                },
+              ],
+              details: { approved: false, judge },
+            };
+          }
+        }
+      }
+
+      const applied = gate.applyTriageDecision(decision, {
+        judgeModel: judge.modelUsed,
+        judgeReason: judge.reason,
+      });
+      if (!applied.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: `⚠️ WORKFLOW GATE [RE-TRIAGE REJECTED]: ${applied.reason}` }],
+          details: { approved: false, reason: applied.reason },
+        };
+      }
+
+      // Cache-Pinned Browser Tools: activate ONCE at Turn-1 triage for UI tasks so tool schema
+      // stays 100% stable across Recon, Brainstorm, Implement, Verify, and Fix (~95-99% cache hits!)
+      let chromeInfo = "";
+      if (decision.needsBrowserVerify) {
+        const { total } = activateChromeToolsOnce(pi, ctx);
+        if (total > 0) {
+          chromeInfo = `Browser tools pinned ON (${total} chrome_* tools active for this UI session — do NOT unload mid-session so prompt cache stays warm).`;
+        }
+      }
+
+      persistAndSync(ctx);
+
+      // Dynamic, just-in-time plugin checklist (ONLY lines relevant to THIS repo & task!)
+      const lines: string[] = [
+        `Triage accepted (${decision.kind}${judge.modelUsed ? ` · judged by ${judge.modelUsed}` : ""}).`,
+      ];
+      if (repoProfile.hasGraphify) {
+        lines.push("- Graphify active: read `graphify-out/GRAPH_REPORT.md` before broad grepping, and run `graphify update .` after code edits.");
+      }
+      if (decision.kind === "research") {
+        lines.push("- Research mode: read `deep-research` AND `research-bridge` skills (<location> from <available_skills>), use `web_search`/`fetch_content`, and write both `REPORT.md` and `AGENT_REFERENCE.md`. Coding gates disabled.");
+      } else if (decision.needsBrainstorm) {
+        lines.push("- Brainstorm & Approval active: read `brainstorming` (and any UI/domain skill like `impeccable`) from `<available_skills>`, present 2–3 approaches with trade-offs (preferring small battle-tested libraries for parsers/evaluators/crypto/ML), and WAIT for user approval before editing code/tests.");
+      } else if (decision.kind === "bugfix") {
+        lines.push("- Bugfix mode: read `systematic-debugging` from `<available_skills>` first, reproduce root cause, write regression test, fix, verify, and run `red-team` review.");
+      } else if (decision.kind === "trivial_fix") {
+        lines.push("- Trivial 1-file fix: Red→Green TDD on 1 source file (editing a 2nd source file will trigger scope-drift re-triage).");
+      }
+      if (chromeInfo) lines.push(`- ${chromeInfo}`);
+      if (decision.testCommand) {
+        lines.push(`- Verification command registered: \`${decision.testCommand}\` (run via native \`bash\`).`);
+      } else if (repoProfile.discoveredTestCommands.length > 0 && decision.verifyMethod === "tests") {
+        lines.push(`- Auto-discovered test commands: ${repoProfile.discoveredTestCommands.slice(0, 4).join(", ")}.`);
+      }
+      if (decision.needsRedTeam) {
+        lines.push('- Milestone review required: dispatch `subagent({ agent: "red-team", task: "...", cwd: "..." })` before finishing.');
+      }
+
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+        details: { decision, judge, repoId: repoProfile.repoId },
+      };
+    },
+  });
+
   pi.on("tool_call", async (event, ctx) => {
-    const check = gate.checkToolCall(event.toolName, (event.input ?? {}) as Record<string, unknown>, cwd);
+    const check = gate.checkToolCall(event.toolName, (event.input ?? {}) as Record<string, unknown>, cwd, {
+      chromeAvailable: hasChromeToolsInstalled(),
+    });
     if (!check) return;
 
     if (ctx?.hasUI && typeof ctx?.ui?.select === "function") {
       const label =
-        check.gate === "brainstorm"
-          ? "Workflow Gate: Editing source code before Brainstorm/Plan. Allow?"
-          : check.gate === "approval"
-            ? "Workflow Gate: Brainstorming started — approve approach and allow edits now?"
-            : check.gate === "ui"
-              ? "Workflow Gate: Committing UI changes without Chrome verification. Allow?"
-              : "Workflow Gate: Committing/merging with unverified edits. Allow?";
+        check.gate === "tamper"
+          ? "Workflow Gate: Agent attempted to edit protected workflow-gate files. Allow?"
+          : check.gate === "triage" || check.gate === "brainstorm"
+            ? "Workflow Gate: Editing code before workflow_decision(triage). Allow?"
+            : check.gate === "scope_drift"
+              ? "Workflow Gate: Scope drifted beyond triaged boundary. Allow?"
+              : check.gate === "approval"
+                ? "Workflow Gate: Brainstorming active — approve approach and allow edits now?"
+                : check.gate === "ui"
+                  ? "Workflow Gate: Committing UI changes without Chrome verification. Allow?"
+                  : "Workflow Gate: Committing/merging with unverified edits. Allow?";
       const allowLabel =
-        check.gate === "brainstorm"
-          ? "Allow — trivial 1-file fix (skip brainstorm)"
-          : check.gate === "approval"
-            ? "Allow — approve and edit now"
-            : "Allow anyway (override gate)";
+        check.gate === "tamper"
+          ? "Allow this edit once"
+          : check.gate === "triage" || check.gate === "brainstorm" || check.gate === "scope_drift"
+            ? "Allow — bypass gate for this session"
+            : check.gate === "approval"
+              ? "Allow — approve and edit now"
+              : "Allow anyway (override gate)";
       const choice = await ctx.ui.select(label, ["Block — follow workflow gate", allowLabel]);
       if (choice === allowLabel) {
-        if (check.gate === "brainstorm") {
+        if (check.gate === "triage" || check.gate === "brainstorm" || check.gate === "scope_drift") {
           gate.state.trivialBypass = true;
           persistAndSync(ctx);
         } else if (check.gate === "approval") {
@@ -1522,8 +2042,41 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     if (toolName === "write" || toolName === "edit") {
       if (isError) return;
       const branch = gate.state.branchWarned ? null : getCurrentGitBranch(cwd);
-      const { changed, warnings } = gate.onFileMutated(String(input.path ?? ""), cwd, branch);
-      if (changed) persistAndSync(ctx);
+      const { changed, warnings, ambiguousUiCandidate } = gate.onFileMutated(
+        String(input.path ?? ""),
+        cwd,
+        branch,
+        { hasNextOrNuxt: repoProfile.hasNextOrNuxt, learned: learnedProfile },
+      );
+
+      if (ambiguousUiCandidate) {
+        const snippet = readSnippet(cwd, ambiguousUiCandidate, 20);
+        const verdict = await judgeUiFile(ctx, judgeConfig, {
+          filePath: ambiguousUiCandidate,
+          snippet,
+          repoSummary: repoProfile.summary,
+        });
+        const trustworthy = verdict.invoked && !verdict.fallback;
+        if (verdict.isBrowserUi) {
+          gate.state.uiEdited = true;
+          gate.state.browserVerified = false;
+          if (trustworthy && !learnedProfile.uiPaths.includes(ambiguousUiCandidate)) {
+            learnedProfile.uiPaths.push(ambiguousUiCandidate);
+            saveLearnedProfile(cwd, learnedProfile);
+          }
+          activateChromeToolsOnce(pi, ctx);
+          warnings.push(
+            `ℹ️ WORKFLOW GATE [UI DETECTED]: \`${ambiguousUiCandidate}\` classified as browser UI (${verdict.reason || "visual check needed"}). Chrome tools pinned ON for verification.`,
+          );
+        } else if (trustworthy) {
+          if (!learnedProfile.nonUiPaths.includes(ambiguousUiCandidate)) {
+            learnedProfile.nonUiPaths.push(ambiguousUiCandidate);
+            saveLearnedProfile(cwd, learnedProfile);
+          }
+        }
+      }
+
+      if (changed || ambiguousUiCandidate) persistAndSync(ctx);
       if (warnings.length > 0) {
         return { content: appendWarnings(event.content as any, warnings) };
       }
@@ -1547,8 +2100,47 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           : typeof detailsExit === "number"
             ? detailsExit
             : undefined;
-      const { changed, warnings } = gate.onBashResult(command, text, isError, exitCode);
-      if (changed) persistAndSync(ctx);
+      const knownCmds = gate.getKnownTestCommands(repoProfile, learnedProfile);
+      const { changed, warnings, needsCustomTestJudge } = gate.onBashResult(
+        command,
+        text,
+        isError,
+        exitCode,
+        knownCmds,
+      );
+
+      let extraChanged = false;
+      if (needsCustomTestJudge && isExitCodeAuthoritative(command)) {
+        if (judgeConfig.criticMode === "off" && gate.state.triage?.verifyMethod === "manual_smoke") {
+          const marked = gate.markVerifiedByJudge(command);
+          extraChanged = marked.changed;
+          warnings.push(...marked.warnings);
+        } else {
+          const diffStat = getGitDiffStat(cwd);
+          const judge = await judgeCustomTestCommand(ctx, judgeConfig, {
+            command,
+            sanitizedCommand: sanitizeCommandSummary(command),
+            exitCode,
+            diffStat,
+            outputTail: text,
+            repoSummary: repoProfile.summary,
+          });
+          if (judge.verified) {
+            const marked = gate.markVerifiedByJudge(command);
+            extraChanged = marked.changed;
+            warnings.push(...marked.warnings);
+            if (
+              judge.cacheCommandPrefix &&
+              !learnedProfile.verifiedTestCommands.includes(judge.cacheCommandPrefix)
+            ) {
+              learnedProfile.verifiedTestCommands.push(judge.cacheCommandPrefix);
+              saveLearnedProfile(cwd, learnedProfile);
+            }
+          }
+        }
+      }
+
+      if (changed || extraChanged) persistAndSync(ctx);
       if (warnings.length > 0) {
         return { content: appendWarnings(event.content as any, warnings) };
       }
@@ -1571,7 +2163,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("workflow-reset", {
-    description: "Reset workflow-gate phase progress for a new task",
+    description: "Reset workflow-gate phase & triage state for a new task",
     handler: async (_args, ctx) => {
       gate.reset();
       persistAndSync(ctx);
@@ -1579,13 +2171,23 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     },
   });
 
+  pi.registerCommand("workflow-bypass", {
+    description: "Temporarily bypass workflow-gate blocks for this session",
+    handler: async (_args, ctx) => {
+      gate.state.trivialBypass = true;
+      gate.state.brainstormApproved = true;
+      persistAndSync(ctx);
+      ctx?.ui?.notify?.("Workflow gate bypassed for this repo session (/workflow-reset to re-enable).", "info");
+    },
+  });
+
   pi.registerCommand("workflow-status", {
-    description: "Show detailed workflow-gate phases, artifacts, and verification/review status",
+    description: "Show workflow-gate phases, triage decision, learned profile, and critic config",
     handler: async (_args, ctx) => {
       const s = gate.state;
       const lines = [
         formatPhaseStrip(s),
-        `verified=${s.verified} reviewed=${s.reviewed} codeEdited=${s.codeEdited}`,
+        `verified=${s.verified} reviewed=${s.reviewed} codeEdited=${s.codeEdited} critic=${judgeConfig.criticMode}(${judgeConfig.criticModel})`,
         s.lastTestCommand ? `lastTest: ${s.lastTestCommand}` : "",
         s.lastReviewSource ? `lastReview: ${s.lastReviewSource}` : "",
       ].filter(Boolean);
@@ -1612,6 +2214,57 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         persistAndSync(ctx);
         ctx?.ui?.notify?.(`Workflow gate advanced to ${target}.`, "info");
       }
+    },
+  });
+
+  pi.registerCommand("workflow-critic", {
+    description: "Configure Decision Model Critic: /workflow-critic [shortcuts-only|always|off|status|model <provider/id|auto-free|active>]",
+    handler: async (args, ctx) => {
+      const parts = args.trim().split(/\s+/).filter(Boolean);
+      const sub = (parts[0] || "status").toLowerCase();
+      if (sub === "status") {
+        const candidates = resolveCriticCandidates(ctx?.modelRegistry, ctx?.model, judgeConfig)
+          .map((m: any) => `${m.provider}/${m.id}`)
+          .join(" -> ");
+        ctx?.ui?.notify?.(
+          `Critic mode=${judgeConfig.criticMode} | configured=${judgeConfig.criticModel} | chain=${candidates || "(none)"}`,
+          "info",
+        );
+        return;
+      }
+      if (sub === "shortcuts-only" || sub === "always" || sub === "off") {
+        judgeConfig = { ...judgeConfig, criticMode: sub as CriticMode };
+        saveJudgeConfig(judgeConfig);
+        ctx?.ui?.notify?.(`Decision critic mode set to '${sub}'.`, "info");
+        return;
+      }
+      if (sub === "model" && parts[1]) {
+        judgeConfig = { ...judgeConfig, criticModel: parts[1] };
+        saveJudgeConfig(judgeConfig);
+        ctx?.ui?.notify?.(`Decision critic model set to '${parts[1]}'.`, "info");
+        return;
+      }
+      ctx?.ui?.notify?.("Usage: /workflow-critic [shortcuts-only|always|off|status|model <provider/id|auto-free|active>]", "warning");
+    },
+  });
+
+  pi.registerCommand("workflow-profile", {
+    description: "Inspect or clear out-of-repo learned workflow profile: /workflow-profile [show|clear]",
+    handler: async (args, ctx) => {
+      const sub = (args.trim() || "show").toLowerCase();
+      if (sub === "clear") {
+        clearLearnedProfile(cwd);
+        learnedProfile = loadLearnedProfile(cwd, repoProfile.manifestFingerprint);
+        ctx?.ui?.notify?.("Cleared out-of-repo learned profile for this repo.", "info");
+        return;
+      }
+      const msg = [
+        `repoId=${repoProfile.repoId}`,
+        `discoveredTests=[${repoProfile.discoveredTestCommands.slice(0, 5).join(", ")}]`,
+        `cachedTests=[${learnedProfile.verifiedTestCommands.join(", ")}]`,
+        `nonUi=[${learnedProfile.nonUiPaths.join(", ")}]`,
+      ].join(" | ");
+      ctx?.ui?.notify?.(msg, "info");
     },
   });
 }

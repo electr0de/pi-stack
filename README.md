@@ -114,9 +114,9 @@ Just pull the latest `pi-stack` and re-run `./install.sh` — it automatically d
 - **`degoog/`** — Complete Docker/Podman Compose bundle (**degoog** + **Postgres 17** + **FlareSolverr** + **Browserless Chromium** + custom **Camoufox** anti-detect Firefox sidecar) with automatic rootless Podman UID mapping (`PUID=0`/`PGID=0`) and SELinux `:Z` volume relabeling. See [degoog/README.md](degoog/README.md).
 - **`impeccable`** (`~/.agents/skills/`) — Frontend/UI design craft skill, activated *only* on UI/frontend tasks (zero overhead on backend/CLI work).
 - **`deep-research` + `research-bridge`** — Citation-tracked multi-source research pipeline wired to Pi's native web tools, automatically generating **both** a human-readable `REPORT.md` and a compact (≤ 2,500-token) machine-dense **`AGENT_REFERENCE.md`** for AI agents. (`research-bridge` uses `disable-model-invocation: true` → 0 idle catalog tokens.)
-- **`extensions/lazy-browser-tools.ts`** — Defers all 19 `chrome_*` tools at startup behind one `browser_tools` toggle tool and `/browser-tools [on|off|status]`.
-- **`extensions/workflow-gate.ts`** — Red-team-hardened replacement for `pi-superpowers-plus`'s `workflow-monitor.ts`: live footer phase strip (`✓brainstorm → ✓plan → ✓execute → ✓verify → ✓review → ✓finish`), active `tool_call` gating (enforcing Brainstorm → User Approval before editing code/tests on features, blocking `bash` write-smuggling during approval, allowing immediate Red-TDD on 1-file trivial fixes and `systematic-debugging` on bug investigations, plus interactive `ctx.ui.select` overrides in TUI), exit-code-verified test detection across JS/TS/Python (`uv run`/`poetry run`)/Go/Rust/shell/custom-path runners, browser JS/Canvas UI detection, post-test UI & Red-Team next-step guidance, conjunctive `red-team`/`code-reviewer` verdict gating, automatic invalidation on post-review edits, zero accidental resets, and zero idle system-prompt tokens.
-- **`APPEND_SYSTEM.md` & `AGENTS.md`** — Appends cleanly to Pi's native system prompt (instead of replacing it with `SYSTEM.md`), preserving prompt prefix caching (~99% cache hit rate on repeat turns).
+- **`extensions/lazy-browser-tools.ts`** — Defers all 19 `chrome_*` tools at startup behind one `browser_tools` toggle tool and `/browser-tools [on|off|status]`. On UI tasks, `workflow_decision(triage)` activates them once on Turn 1 and pins them ON for the session so prompt prefix caching stays ~95–99% warm across every phase (resetting to OFF automatically on `session_start` for non-UI tasks).
+- **`extensions/workflow-gate.ts` + `extensions/lib/{repo-profile,decision-judge}.ts`** — Evidence-based Decision-Model replacement for `pi-superpowers-plus`'s `workflow-monitor.ts`: forces structured `workflow_decision(triage)` before code edits or mutating subagents, auto-discovers repo test commands from live manifests (`package.json`, `Makefile`, `justfile`, `pyproject.toml`, `Cargo.toml`, `go.mod`, etc.), auto-escalates `trivial_fix` scope drift (>1 source file), judges shortcuts / custom test runners / ambiguous UI files via a free OpenRouter Decision Model (`openrouter/free` → `google/gemma-4-26b-a4b-it:free` → `scaledown/toolcall-fast:free` → `ctx.model` fallback), stores per-worktree state & auto-invalidating learned profiles **outside** project repos under `~/.pi/agent/workflow-gate/<repo-hash>/` (zero `git status` pollution!), and dynamically detects read-only subagents from agent frontmatter.
+- **`APPEND_SYSTEM.md` & `AGENTS.md`** — Ultra-lean (~3 KB, ~50% smaller) system prompt appendix that preserves prompt prefix caching while delegating repo/task-specific guidance dynamically to `workflow_decision`.
 - **6 Isolated Subagents (`~/.pi/agent/agents/`)** — `implementer`, `spec-reviewer`, `code-reviewer`, `red-team`, `researcher`, and `worker`. All omit `model:` so they automatically inherit **your** configured `defaultModel`.
 
 ---
@@ -154,7 +154,7 @@ Just describe what you want to build or fix inside a git repo:
 ### 2. Frontend & UI Design (`impeccable` + Lazy Browser Tools)
 When you ask Pi to design, build, or debug a web UI:
 - Pi loads `impeccable` automatically (`shape`/`context` during planning → `craft-floor.md` right before UI edits → `audit`/`polish` during review).
-- When it needs to inspect rendered layout, click elements, capture console errors, or take screenshots, Pi autonomously calls `browser_tools({ enabled: true })` to load all 19 `chrome_*` tools — and unloads them with `browser_tools({ enabled: false })` when finished.
+- On UI tasks (`needsBrowserVerify: true`), `workflow_decision(triage)` automatically pins all 19 `chrome_*` tools ON once at Turn 1 and keeps them active for the rest of that UI session so prompt prefix caching stays ~95–99% warm across every phase (resetting to OFF automatically on `session_start` for non-UI tasks).
 - Toggle manually anytime with `/browser-tools on`, `/browser-tools off`, or `/browser-tools status`.
 
 ### 3. Red-Team, Code Review & Security Milestones
@@ -182,7 +182,9 @@ Pi saves a citation-verified human report (`REPORT.md` + `sources.jsonl` / `evid
 | `/skill:impeccable` | Force-load the UI/UX design craft skill |
 | `/skill:deep-research` | Force-load the dual Human + Bot deep research workflow |
 | `/skill:ctx-stats` / `/skill:ctx-doctor` | Check `context-mode` token savings or diagnose issues |
-| `/workflow-status` / `/workflow-next` / `/workflow-reset` | Inspect, advance, or reset the `workflow-gate` phase tracker |
+| `/workflow-status` / `/workflow-next` / `/workflow-reset` / `/workflow-bypass` | Inspect, advance, reset, or temporarily bypass the `workflow-gate` tracker |
+| `/workflow-critic [shortcuts-only\|always\|off\|status\|model <id>]` | Inspect or configure the Decision Model Critic (default: `shortcuts-only`, `auto-free` OpenRouter → `ctx.model`) |
+| `/workflow-profile [show\|clear]` | Inspect or clear the out-of-repo learned verification/UI profile for the current repo |
 
 **Subagent roster** (all inherit your `defaultModel`):
 `implementer`, `spec-reviewer`, `code-reviewer`, `red-team`, `researcher`, `worker`.

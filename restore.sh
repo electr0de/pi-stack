@@ -259,7 +259,8 @@ if [ "$REMOVE_EXTRAS" -eq 1 ]; then
 fi
 
 if [ "$USE_LATEST" -eq 0 ] && [ "$REMOVE_PACKAGES" -eq 1 ] && [ "$REMOVE_SKILLS" -eq 1 ] && [ "$REMOVE_EXTRAS" -eq 1 ]; then
-  rm -f "$STATE_FILE" "$BASELINE_PTR"
+  rm -rf "$PI_AGENT_DIR/workflow-gate"
+  rm -f "$PI_AGENT_DIR/workflow-gate.json" "$STATE_FILE" "$BASELINE_PTR"
 fi
 
 echo ""

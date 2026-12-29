@@ -6,7 +6,7 @@ const CHROME_PREFIX = "chrome_";
 const PARAMS = Type.Object({
   enabled: Type.Boolean({
     description:
-      "true to activate all Chrome DevTools browser tools (navigate, click, screenshot, snapshot, execute_js, tabs, etc.); false to unload them and save context.",
+      "true to activate all Chrome DevTools browser tools for this UI session (keep active for the session to preserve prompt prefix cache hits); false only if explicitly switching away from UI work.",
   }),
 });
 
@@ -36,9 +36,14 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
     return { changed: removed, total: chromeTools.length };
   };
 
-  // Defer Chrome DevTools on session start so non-UI sessions pay zero schema overhead.
+  // Defer Chrome DevTools on fresh session start so non-UI sessions pay zero schema overhead.
+  // Skip disabling when resuming an existing session (entries > 0) so resumed UI sessions stay cache-pinned.
   for (const ev of ["session_start", "session_switch"] as const) {
     pi.on(ev, async (_event, ctx) => {
+      const hasPriorEntries =
+        typeof (ctx as any)?.sessionManager?.getEntries === "function" &&
+        ((ctx as any).sessionManager.getEntries() || []).length > 0;
+      if (hasPriorEntries) return;
       const { changed } = setChromeTools(false);
       if (changed > 0) {
         ctx?.ui?.setStatus?.("browser-tools", "browser: idle (/browser-tools on)");
@@ -50,11 +55,11 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
     name: "browser_tools",
     label: "Browser Tools",
     description:
-      "Load or unload the 19 Chrome DevTools browser automation/debugging tools (chrome_navigate, chrome_snapshot, chrome_screenshot, chrome_execute_js, etc.) on demand. Call with enabled=true before inspecting or debugging a web UI, and enabled=false afterward to reclaim context.",
+      "Load the 19 Chrome DevTools browser automation/debugging tools (chrome_navigate, chrome_snapshot, chrome_screenshot, chrome_execute_js, etc.) on demand. On UI tasks, workflow_decision(triage) activates them automatically once on Turn 1; keep them active for the session to preserve prompt prefix cache hits (session_start resets them for the next session).",
     promptSnippet:
-      "Load or unload Chrome DevTools browser tools on demand (use before web UI debugging/verification)",
+      "Load Chrome DevTools browser tools on demand (auto-pinned on UI tasks by workflow_decision; keep active during UI sessions for prefix cache hits)",
     promptGuidelines: [
-      "Call browser_tools({ enabled: true }) before attempting to use chrome_* tools for web debugging or visual UI verification, and browser_tools({ enabled: false }) once finished.",
+      "If chrome_* tools are not already active for a web UI task, call browser_tools({ enabled: true }) once and keep them enabled for the rest of that UI session to preserve prompt prefix cache hits (do not toggle off/on mid-session).",
     ],
     parameters: PARAMS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -69,12 +74,14 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
       }
       ctx?.ui?.setStatus?.(
         "browser-tools",
-        params.enabled ? `browser: active (${total} tools)` : "browser: idle (/browser-tools on)",
+        params.enabled
+          ? `browser: active (${total} tools, cache-pinned)`
+          : "browser: idle (/browser-tools on)",
       );
       const names = getChromeTools().join(", ");
       const msg = params.enabled
-        ? `Activated ${total} Chrome DevTools tools (${changed} newly enabled): ${names}. Read the chrome-dev-tools skill if you need usage tips.`
-        : `Unloaded ${total} Chrome DevTools tools (${changed} deactivated) to save context.`;
+        ? `Activated ${total} Chrome DevTools tools (${changed} newly enabled): ${names}. Keep them active for the remainder of this UI session to preserve prompt prefix cache hits.`
+        : `Unloaded ${total} Chrome DevTools tools (${changed} deactivated).`;
       return {
         content: [{ type: "text", text: msg }],
         details: { enabled: params.enabled, changed, total },
@@ -98,7 +105,11 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
       }
       if (arg === "on") {
         const { total } = setChromeTools(true);
-        ctx?.ui?.setStatus?.("browser-tools", `browser: active (${total} tools)`);
+        if (total === 0) {
+          ctx?.ui?.notify?.("No chrome_* tools installed (install npm:pi-chrome-dev-tools).", "warning");
+          return;
+        }
+        ctx?.ui?.setStatus?.("browser-tools", `browser: active (${total} tools, cache-pinned)`);
         ctx?.ui?.notify?.(`Enabled ${total} Chrome DevTools tools.`, "info");
         return;
       }

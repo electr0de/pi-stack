@@ -96,6 +96,8 @@ EOF
     test -f "$HOME/.pi/agent/AGENTS.md" && echo "OK: AGENTS.md"
     test -f "$HOME/.pi/agent/extensions/lazy-browser-tools.ts" && echo "OK: lazy-browser-tools.ts"
     test -f "$HOME/.pi/agent/extensions/workflow-gate.ts" && echo "OK: workflow-gate.ts"
+    test -f "$HOME/.pi/agent/extensions/lib/repo-profile.ts" && echo "OK: lib/repo-profile.ts"
+    test -f "$HOME/.pi/agent/extensions/lib/decision-judge.ts" && echo "OK: lib/decision-judge.ts"
     test -f "$HOME/.pi/agent/skills/research-bridge/SKILL.md" && echo "OK: research-bridge"
     test -f "$HOME/.agents/skills/impeccable/SKILL.md" && echo "OK: impeccable installed"
     test -f "$HOME/.agents/skills/deep-research/SKILL.md" && echo "OK: deep-research installed"
@@ -150,13 +152,21 @@ EOF
 
     node --experimental-strip-types -e '\''
       import { WorkflowGate } from "/home/tester/.pi/agent/extensions/workflow-gate.ts";
+      import { discoverRepoProfile, isNoOpCommand } from "/home/tester/.pi/agent/extensions/lib/repo-profile.ts";
       const g = new WorkflowGate();
-      g.onFileMutated("/home/tester/repo/docs/plans/a-design.md", "/home/tester/repo");
+      if (g.checkToolCall("edit", { path: "/home/tester/repo/src/x.js" }, "/home/tester/repo")?.gate !== "triage") {
+        throw new Error("workflow-gate must require triage before edit");
+      }
+      g.applyTriageDecision({
+        kind: "trivial_fix", needsBrainstorm: false, needsBrowserVerify: false, needsRedTeam: true,
+        skillsToLoad: [], testCommand: "npm test", verifyMethod: "tests", libraryCheck: "none", reason: "test"
+      });
       g.onFileMutated("/home/tester/repo/src/x.js", "/home/tester/repo", "feat/x");
       g.onBashResult("npm test", "1 passed", false, 0);
       g.onSubagentResult({ agent: "red-team" }, { results: [{ agent: "red-team", exitCode: 0 }] }, "Verdict: PASS", false);
-      if (!g.state.verified || !g.state.reviewed) throw new Error("workflow-gate check failed");
-      console.log("OK: workflow-gate.ts runtime check passed");
+      if (!g.state.verified || !g.state.reviewed || !isNoOpCommand(":")) throw new Error("workflow-gate check failed");
+      discoverRepoProfile("/tmp/sample-repo");
+      console.log("OK: workflow-gate.ts + lib runtime check passed");
     '\''
 
     echo "--- [5/6] Running config-only /stack/restore.sh --yes (verifying baseline preserved) then --full --yes ---"
@@ -172,6 +182,8 @@ EOF
     grep -q "npm:friend-custom-pkg" "$HOME/.pi/agent/settings.json"
     ! grep -q "context-mode" "$HOME/.pi/agent/settings.json"
     test ! -e "$HOME/.pi/agent/APPEND_SYSTEM.md"
+    test ! -e "$HOME/.pi/agent/extensions/lib"
+    test ! -e "$HOME/.pi/agent/workflow-gate"
     test ! -e "$HOME/.pi/agent/web-search.json"
     test ! -e "$HOME/.pi/agent/.pi-stack-state.json"
     test ! -e "$HOME/.agents/skills/impeccable"

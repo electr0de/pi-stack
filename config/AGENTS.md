@@ -1,9 +1,10 @@
 # Global Agent Notes
 
-## Workflow Tracking (`workflow-gate.ts` + Stock `pi-superpowers-plus`)
+## Decision-Driven Workflow Gate (`workflow-gate.ts` + Stock `pi-superpowers-plus`)
 - `settings.json` loads stock `npm:pi-superpowers-plus` (`plan-tracker.ts`, `subagent/index.ts`, all 12 `skills/`) while disabling its buggy `workflow-monitor.ts` extension.
-- `~/.pi/agent/extensions/workflow-gate.ts` provides the forward-only phase strip (`brainstorm → plan → execute → verify → review → finish`), active `tool_call` gates (Brainstorm → User Approval before feature edits, pre-commit verify & Chrome UI gates, interactive TUI override prompts), post-test UI/Red-Team guidance, and state persistence (`.pi/workflow-gate.json`).
-- `workflow-gate.ts` accepts both relative and absolute `docs/plans/` paths inside cwd, never resets on duplicate `plan_tracker init` or skill re-reads, verifies test runs by exit code across common runners (including `pnpm test`, `uv run pytest`, `poetry run pytest`, `cargo test`, `go test`, `python -m unittest`, `node test/...`, and custom-path toolchains), detects both markup and client/public JS/TS UI files, and tracks conjunctive `red-team`/`code-reviewer`/`spec-reviewer` subagent verdicts. Only `/workflow-reset` resets state; `/workflow-next execute` manually unlocks approval if needed.
+- `~/.pi/agent/extensions/workflow-gate.ts` (with `lib/repo-profile.ts` & `lib/decision-judge.ts`) registers the `workflow_decision` tool, forces triage before code edits or mutating subagents, auto-discovers repo test commands from manifests, auto-escalates `trivial_fix` scope drift (>1 source file), pins Chrome tools ON once at Turn-1 triage for UI tasks (preserving prompt prefix cache hits), and judges risky shortcuts / unknown test runners / ambiguous UI files using the free OpenRouter Decision Model (`openrouter/free` → `google/gemma-4-26b-a4b-it:free` → `scaledown/toolcall-fast:free` → `ctx.model` fallback).
+- Both session state and auto-invalidating learned repo profiles live outside project repos under `~/.pi/agent/workflow-gate/<repo-hash>/` (keyed by git common-dir so worktrees share profiles and `git status` stays clean).
+- Commands: `/workflow-status`, `/workflow-next`, `/workflow-reset`, `/workflow-bypass`, `/workflow-critic [shortcuts-only|always|off|status|model <id>]`, `/workflow-profile [show|clear]`.
 - `plan_tracker` tracks tasks (requires `index` on `update`), not workflow phases.
 
 ## Subagents

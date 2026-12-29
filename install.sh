@@ -764,6 +764,7 @@ if [ "$PRIOR_STATUS" = "failed" ] || [ "$PRIOR_STATUS" = "in_progress" ] || [ "$
     "$PI_AGENT_DIR/AGENTS.md" \
     "$PI_AGENT_DIR/extensions/lazy-browser-tools.ts" \
     "$PI_AGENT_DIR/extensions/workflow-gate.ts" \
+    "$PI_AGENT_DIR/extensions/lib" \
     "$PI_AGENT_DIR/skills/research-bridge" \
     "$PI_AGENT_DIR/agents" \
     "$PONYTAIL_CFG" \
@@ -1176,7 +1177,7 @@ printf '%s\n' "${PODMAN_COMPOSE_INSTALLER:-$PODMAN_COMPOSE_PREV}" > "$RUN_BACKUP
 CURRENT_STEP="install-configs"
 info "Installing APPEND_SYSTEM.md, AGENTS.md, extensions, skills, and subagents..."
 
-mkdir -p "$PI_AGENT_DIR/extensions" "$PI_AGENT_DIR/skills/research-bridge" "$PI_AGENT_DIR/agents" "$(dirname "$PONYTAIL_CFG")"
+mkdir -p "$PI_AGENT_DIR/extensions/lib" "$PI_AGENT_DIR/skills/research-bridge" "$PI_AGENT_DIR/agents" "$(dirname "$PONYTAIL_CFG")"
 
 if [ -f "$PI_AGENT_DIR/SYSTEM.md" ]; then
   rm -f "$PI_AGENT_DIR/SYSTEM.md"
@@ -1192,6 +1193,7 @@ cp "$CONFIG_DIR/APPEND_SYSTEM.md" "$PI_AGENT_DIR/APPEND_SYSTEM.md"
 cp "$CONFIG_DIR/AGENTS.md" "$PI_AGENT_DIR/AGENTS.md"
 cp "$CONFIG_DIR/extensions/lazy-browser-tools.ts" "$PI_AGENT_DIR/extensions/lazy-browser-tools.ts"
 cp "$CONFIG_DIR/extensions/workflow-gate.ts" "$PI_AGENT_DIR/extensions/workflow-gate.ts"
+cp "$CONFIG_DIR/extensions/lib/"*.ts "$PI_AGENT_DIR/extensions/lib/"
 cp "$CONFIG_DIR/skills/research-bridge/SKILL.md" "$PI_AGENT_DIR/skills/research-bridge/SKILL.md"
 cp "$CONFIG_DIR/agents/"*.md "$PI_AGENT_DIR/agents/"
 cp "$CONFIG_DIR/ponytail/config.json" "$PONYTAIL_CFG"
