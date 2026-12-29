@@ -1097,12 +1097,22 @@ export class WorkflowGate {
       this.state.artifacts.brainstorm = rel;
       this.state.designPrompted = false;
       this.advanceForward("brainstorm", true);
+      if (!this.state.planApproved && !this.state.trivialBypass) {
+        warnings.push(
+          `ℹ️ WORKFLOW GATE [DESIGN SAVED]: \`${rel}\` saved. Summarize the design concisely and END YOUR TURN now (do NOT edit code or scaffold files yet) so the user can review and approve.`,
+        );
+      }
       return { changed: true, warnings };
     }
     if (/^docs\/plans\/.+\.md$/i.test(rel)) {
       this.state.artifacts.plan = rel;
       this.state.planPrompted = false;
       this.advanceForward("plan", true);
+      if (!this.state.planApproved && !this.state.trivialBypass) {
+        warnings.push(
+          `ℹ️ WORKFLOW GATE [PLAN SAVED]: \`${rel}\` saved. STOP and END YOUR TURN now (do NOT run plan_tracker init or edit code/config yet) so the user can review the plan and choose Subagent-Driven vs. Direct execution.`,
+        );
+      }
       return { changed: true, warnings };
     }
 
@@ -2327,6 +2337,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     if (!check) return;
 
     if (ctx?.hasUI && typeof ctx?.ui?.select === "function") {
+      const hasPlan = Boolean(gate.state.artifacts.plan);
       const label =
         check.gate === "tamper"
           ? "Workflow Gate: Agent attempted to edit protected workflow-gate files. Allow?"
@@ -2335,7 +2346,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             : check.gate === "scope_drift"
               ? "Workflow Gate: Scope drifted beyond triaged boundary. Allow?"
               : check.gate === "approval"
-                ? "Workflow Gate: Brainstorming active — approve approach and allow edits now?"
+                ? hasPlan
+                  ? `Workflow Gate: Plan saved (${gate.state.artifacts.plan}) but not yet approved. What next?`
+                  : "Workflow Gate: Design/plan not yet approved. Allow edits now?"
                 : check.gate === "ui"
                   ? "Workflow Gate: Committing UI changes without Chrome verification. Allow?"
                   : "Workflow Gate: Committing/merging with unverified edits. Allow?";
@@ -2345,9 +2358,15 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           : check.gate === "triage" || check.gate === "brainstorm" || check.gate === "scope_drift"
             ? "Allow — bypass gate for this session"
             : check.gate === "approval"
-              ? "Allow — approve and edit now"
+              ? hasPlan
+                ? "Approve plan & allow edits now"
+                : "Allow — approve and edit now"
               : "Allow anyway (override gate)";
-      const choice = await ctx.ui.select(label, ["Block — follow workflow gate", allowLabel]);
+      const blockLabel =
+        check.gate === "approval" && hasPlan
+          ? "Block — stop so I can review the plan first"
+          : "Block — follow workflow gate";
+      const choice = await ctx.ui.select(label, [blockLabel, allowLabel]);
       if (choice === allowLabel) {
         if (check.gate === "triage" || check.gate === "brainstorm" || check.gate === "scope_drift") {
           gate.state.trivialBypass = true;
