@@ -18,6 +18,7 @@ import {
 import {
   getDirectOpenRouterKey,
   judgeCustomTestCommand,
+  judgeReviewVerdict,
   judgeTriageDecision,
   judgeUiFile,
   loadJudgeConfig,
@@ -61,6 +62,8 @@ export interface WorkflowGateState {
   lastTestFailed: boolean;
   designPrompted?: boolean;
   planPrompted?: boolean;
+  needsRedTeamRerun?: boolean;
+  redTeamRerunPrompted?: boolean;
   trivialBypass?: boolean;
   planTotalTasks: number;
   planCompletedIndices: number[];
@@ -74,10 +77,16 @@ const CODE_EXTS = new Set([
   ".c", ".cc", ".cpp", ".cs", ".dart", ".ex", ".exs", ".go", ".java", ".js",
   ".jsx", ".kt", ".kts", ".lua", ".mjs", ".cjs", ".php", ".py", ".rb", ".rs",
   ".scala", ".sh", ".swift", ".ts", ".tsx", ".vue", ".svelte", ".zig",
-  ".html", ".css", ".scss", ".less",
+  ".html", ".css", ".scss", ".sass", ".less", ".pcss", ".styl",
+  ".astro", ".ejs", ".hbs", ".pug", ".jinja", ".jinja2", ".j2", ".njk",
+  ".erb", ".twig", ".gohtml", ".razor", ".liquid",
 ]);
 
-const MARKUP_UI_EXTS = new Set([".html", ".css", ".scss", ".less", ".jsx", ".tsx", ".vue", ".svelte"]);
+const MARKUP_UI_EXTS = new Set([
+  ".html", ".css", ".scss", ".sass", ".less", ".pcss", ".styl",
+  ".jsx", ".tsx", ".vue", ".svelte", ".astro", ".ejs", ".hbs", ".pug",
+  ".jinja", ".jinja2", ".j2", ".njk", ".erb", ".twig", ".gohtml", ".razor", ".liquid",
+]);
 
 const CONFIG_BASENAMES = new Set([
   "package.json",
@@ -188,6 +197,8 @@ export function createInitialState(): WorkflowGateState {
     lastTestFailed: false,
     designPrompted: false,
     planPrompted: false,
+    needsRedTeamRerun: false,
+    redTeamRerunPrompted: false,
     trivialBypass: false,
     planTotalTasks: 0,
     planCompletedIndices: [],
@@ -270,6 +281,8 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
   boolField("lastTestFailed");
   boolField("designPrompted");
   boolField("planPrompted");
+  boolField("needsRedTeamRerun");
+  boolField("redTeamRerunPrompted");
   boolField("trivialBypass");
 
   if (
@@ -362,8 +375,8 @@ export function isUiFile(relPath: string, hasNextOrNuxt = false): boolean {
   if (hasNextOrNuxt && /(^|\/)server\//.test(lower)) {
     return false;
   }
-  if (MARKUP_UI_EXTS.has(path.extname(lower))) return true;
-  return /(^|\/)(?:public|static|frontend|components|pages|views)\/.*\.(?:m?js|ts)$/i.test(lower);
+  if (MARKUP_UI_EXTS.has(path.extname(lower)) || lower.endsWith(".blade.php")) return true;
+  return /(^|\/)(?:public|static|frontend|web|client|ui|templates|components|pages|views)\/.*\.(?:m?js|ts)$/i.test(lower);
 }
 
 function splitCommandSegments(command: string): string[] {
@@ -639,7 +652,7 @@ function stripFencedCodeBlocks(text: string): string {
   return kept.join("\n");
 }
 
-export function classifyReviewVerdict(text: string, exitCode?: number): "pass" | "block" {
+export function classifyReviewVerdictDetailed(text: string, exitCode?: number): "pass" | "block" | "ambiguous" {
   if (typeof exitCode === "number" && exitCode !== 0) return "block";
   const body = stripFencedCodeBlocks(String(text || "")).trim();
   if (!body) return "block";
@@ -655,7 +668,7 @@ export function classifyReviewVerdict(text: string, exitCode?: number): "pass" |
     }
   }
 
-  if (!lastMatch) return "block";
+  if (!lastMatch) return "ambiguous";
 
   if (
     /^[*`"'_\s]*(?:BLOCK(?:ED)?|CHANGES\s+REQUESTED|REQUEST\s+CHANGES|GAPS?|FAIL(?:ED)?)\b/i.test(
@@ -668,7 +681,7 @@ export function classifyReviewVerdict(text: string, exitCode?: number): "pass" |
   if (
     !/^[*`"'_\s]*(?:PASS(?:ED)?|APPROVE(?:D)?|MATCH|LGTM|SHIP)[*`"'_.\s!]*$/i.test(lastMatch.value)
   ) {
-    return "block";
+    return "ambiguous";
   }
 
   const trailer = body.slice(lastMatch.endIndex).trim();
@@ -686,6 +699,10 @@ export function classifyReviewVerdict(text: string, exitCode?: number): "pass" |
   }
 
   return "pass";
+}
+
+export function classifyReviewVerdict(text: string, exitCode?: number): "pass" | "block" {
+  return classifyReviewVerdictDetailed(text, exitCode) === "pass" ? "pass" : "block";
 }
 
 export type GitGateAction = "commit" | "push" | "merge" | "pr" | null;
@@ -954,6 +971,28 @@ export class WorkflowGate {
     return { ok: true };
   }
 
+  hasIncompletePlanTasks(): boolean {
+    return (
+      this.state.planTotalTasks > 0 &&
+      this.state.planCompletedIndices.length < this.state.planTotalTasks
+    );
+  }
+
+  private setExclusiveActivePhase(target: Phase): void {
+    const targetIdx = PHASES.indexOf(target);
+    for (let i = 0; i < PHASES.length; i += 1) {
+      const p = PHASES[i];
+      if (i < targetIdx) {
+        if (this.state.phases[p] === "active") this.state.phases[p] = "complete";
+      } else if (i === targetIdx) {
+        this.state.phases[p] = "active";
+      } else {
+        this.state.phases[p] = "pending";
+      }
+    }
+    this.state.currentPhase = target;
+  }
+
   advanceForward(target: Phase, markTargetComplete = false): boolean {
     const targetIdx = PHASES.indexOf(target);
     const cur = this.state.currentPhase;
@@ -962,6 +1001,7 @@ export class WorkflowGate {
 
     if (cur && curIdx < targetIdx && this.state.phases[cur] === "active") {
       const canAutoComplete =
+        (cur !== "execute" || !this.hasIncompletePlanTasks()) &&
         (cur !== "verify" || this.state.verified) &&
         (cur !== "review" || this.state.reviewed);
       if (canAutoComplete) {
@@ -977,6 +1017,18 @@ export class WorkflowGate {
         changed = true;
       }
     } else if (this.state.phases[target] === "pending") {
+      // Ensure no other phase remains active when activating `target`
+      for (const p of PHASES) {
+        if (p !== target && this.state.phases[p] === "active") {
+          const pIdx = PHASES.indexOf(p);
+          if (pIdx > targetIdx) {
+            this.state.phases[p] = "pending";
+          } else if (p !== "execute" || !this.hasIncompletePlanTasks()) {
+            this.state.phases[p] = "complete";
+          }
+          changed = true;
+        }
+      }
       this.state.phases[target] = "active";
       changed = true;
     }
@@ -1227,12 +1279,15 @@ export class WorkflowGate {
     return false;
   }
 
-  buildPostVerifyNudges(): string[] {
+  buildPostVerifyNudges(chromeAvailable = true): string[] {
     const warnings: string[] = [];
     if (!this.state.codeEdited) return warnings;
 
+    // Don't nudge final UI/red-team review mid-plan while tasks remain in plan_tracker
+    if (this.hasIncompletePlanTasks()) return warnings;
+
     const needsUi = this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
-    if (needsUi && !this.state.browserVerified) {
+    if (needsUi && chromeAvailable && !this.state.browserVerified) {
       warnings.push(
         "ℹ️ WORKFLOW GATE [NEXT: UI VERIFY]: Browser UI changes detected. Verify rendered UI + 0 console errors via chrome_navigate + chrome_snapshot/chrome_execute_js before finishing (keep chrome_* active until session ends for cache hits).",
       );
@@ -1242,20 +1297,26 @@ export class WorkflowGate {
       ? this.state.triage.needsRedTeam
       : this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending";
     if (needsReview && !this.state.reviewed) {
-      warnings.push(
-        'ℹ️ WORKFLOW GATE [NEXT: RED-TEAM REVIEW]: Verification is green, review is still pending. Dispatch subagent({ agent: "red-team", task: "..." }) against your diff and callers before claiming done.',
-      );
+      const prefix = this.state.needsRedTeamRerun
+        ? 'ℹ️ WORKFLOW GATE [RE-RUN RED-TEAM]: Fixes are verified green, but your prior `red-team` review was BLOCKED. Re-dispatch subagent({ agent: "red-team", task: "..." }) against your updated diff before claiming done.'
+        : 'ℹ️ WORKFLOW GATE [NEXT: RED-TEAM REVIEW]: Verification is green, review is still pending. Dispatch subagent({ agent: "red-team", task: "..." }) against your diff and callers before claiming done.';
+      warnings.push(prefix);
     }
     return warnings;
   }
 
-  markVerifiedByJudge(command: string): { changed: boolean; warnings: string[] } {
+  markVerifiedByJudge(
+    command: string,
+    opts?: { chromeAvailable?: boolean },
+  ): { changed: boolean; warnings: string[] } {
     this.state.testRunSeen = true;
     this.state.lastTestCommand = sanitizeCommandSummary(command);
     this.state.verified = true;
     this.state.lastTestFailed = false;
-    this.advanceForward("verify", true);
-    return { changed: true, warnings: this.buildPostVerifyNudges() };
+    if (!this.hasIncompletePlanTasks()) {
+      this.advanceForward("verify", true);
+    }
+    return { changed: true, warnings: this.buildPostVerifyNudges(opts?.chromeAvailable !== false) };
   }
 
   onBashResult(
@@ -1264,6 +1325,7 @@ export class WorkflowGate {
     isError: boolean,
     exitCode?: number,
     extraKnownCommands: readonly string[] = [],
+    opts?: { chromeAvailable?: boolean },
   ): { changed: boolean; warnings: string[]; needsCustomTestJudge?: boolean } {
     const warnings: string[] = [];
     let changed = false;
@@ -1282,14 +1344,20 @@ export class WorkflowGate {
       if (passed) {
         this.state.verified = true;
         this.state.lastTestFailed = false;
-        this.advanceForward("verify", true);
-        warnings.push(...this.buildPostVerifyNudges());
+        if (!this.hasIncompletePlanTasks()) {
+          this.advanceForward("verify", true);
+        }
+        warnings.push(...this.buildPostVerifyNudges(opts?.chromeAvailable !== false));
       } else {
         this.state.verified = false;
         this.state.lastTestFailed = true;
+        this.state.reviewed = false;
         this.state.redRunObserved = true;
-        if (this.state.phases.verify === "complete") {
-          this.state.phases.verify = "active";
+        // Single-active-phase invariant: never leave [verify] and [review] or ✓review together on tests:FAIL!
+        if (this.hasIncompletePlanTasks()) {
+          this.setExclusiveActivePhase("execute");
+        } else {
+          this.setExclusiveActivePhase("verify");
         }
       }
       changed = true;
@@ -1594,12 +1662,37 @@ export class WorkflowGate {
     return null;
   }
 
+  applyMilestoneReviewVerdict(
+    verdict: "pass" | "block",
+    sourceLabel: string,
+    isRedTeam: boolean,
+  ): boolean {
+    this.state.lastReviewSource = sourceLabel;
+    if (verdict === "pass") {
+      this.state.reviewed = true;
+      this.state.needsRedTeamRerun = false;
+      this.state.redTeamRerunPrompted = false;
+      this.advanceForward("review", true);
+    } else {
+      this.state.reviewed = false;
+      if (isRedTeam) {
+        this.state.needsRedTeamRerun = true;
+        this.state.redTeamRerunPrompted = false;
+      }
+      this.setExclusiveActivePhase("review");
+    }
+    return true;
+  }
+
   onSubagentResult(
     input: Record<string, unknown>,
     details: unknown,
     outputText: string,
     isError: boolean,
-  ): boolean {
+  ): {
+    changed: boolean;
+    ambiguousReview?: { reviewerAgent: string; sourceLabel: string; isRedTeam: boolean; outputTail: string };
+  } {
     const requestedAgents: string[] = [];
     if (typeof input.agent === "string") requestedAgents.push(input.agent);
     if (Array.isArray(input.tasks)) {
@@ -1614,19 +1707,38 @@ export class WorkflowGate {
     }
 
     const matchedReviewers = requestedAgents.filter((a) => REVIEWER_AGENTS.has(a));
-    if (matchedReviewers.length === 0) return false;
+    if (matchedReviewers.length === 0) return { changed: false };
+
+    const hasRedTeam = matchedReviewers.includes("red-team");
+    const hasCodeReviewer = matchedReviewers.includes("code-reviewer");
+
+    // Per-task spec-reviewer is ALWAYS part of `execute`, never the final `review` phase.
+    // Per-task code-reviewer while tasks remain incomplete or before verification is also part of `execute`.
+    const isFinalMilestoneReview =
+      hasRedTeam ||
+      (hasCodeReviewer && this.state.verified && !this.hasIncompletePlanTasks());
+
+    if (!isFinalMilestoneReview) {
+      return { changed: false };
+    }
+
+    const milestoneAgents = hasRedTeam
+      ? matchedReviewers.filter((a) => a === "red-team" || a === "code-reviewer")
+      : ["code-reviewer"];
+    const sourceLabel = `subagent:${milestoneAgents.join("+")}`;
 
     const results = (details as any)?.results;
-    let allPassed = !isError;
+    let combinedVerdict: "pass" | "block" | "ambiguous" = isError ? "block" : "pass";
+    let ambiguousText = "";
 
-    if (Array.isArray(results)) {
-      const reviewerResults = results.filter((r: any) => REVIEWER_AGENTS.has(r?.agent));
+    if (!isError && Array.isArray(results)) {
+      const reviewerResults = results.filter((r: any) => milestoneAgents.includes(r?.agent));
       if (reviewerResults.length === 0) {
-        allPassed = false;
+        combinedVerdict = "block";
       } else {
         for (const r of reviewerResults) {
           if (r?.exitCode !== 0) {
-            allPassed = false;
+            combinedVerdict = "block";
             break;
           }
           let reviewerText = "";
@@ -1644,36 +1756,98 @@ export class WorkflowGate {
             }
           }
           const effectiveText = reviewerText || (reviewerResults.length === 1 ? outputText : "");
-          if (classifyReviewVerdict(effectiveText, r.exitCode) !== "pass") {
-            allPassed = false;
+          const v = classifyReviewVerdictDetailed(effectiveText, r.exitCode);
+          if (v === "block") {
+            combinedVerdict = "block";
             break;
+          }
+          if (v === "ambiguous") {
+            combinedVerdict = "ambiguous";
+            ambiguousText = effectiveText;
           }
         }
       }
-    } else if (allPassed) {
-      allPassed = classifyReviewVerdict(outputText, 0) === "pass";
+    } else if (!isError) {
+      combinedVerdict = classifyReviewVerdictDetailed(outputText, 0);
+      if (combinedVerdict === "ambiguous") ambiguousText = outputText;
     }
 
-    this.state.lastReviewSource = `subagent:${matchedReviewers.join("+")}`;
-    const verdict = allPassed ? "pass" : "block";
-    if (verdict === "pass") {
-      this.state.reviewed = true;
-      this.advanceForward("review", true);
-    } else {
-      this.state.reviewed = false;
-      this.state.phases.review = "active";
-      if (this.state.phases.finish !== "pending") this.state.phases.finish = "pending";
-      if (
-        this.state.currentPhase === null ||
-        PHASES.indexOf(this.state.currentPhase) >= PHASES.indexOf("review")
-      ) {
-        this.state.currentPhase = "review";
-      } else {
-        this.advanceForward("review", false);
+    if (combinedVerdict === "ambiguous") {
+      return {
+        changed: false,
+        ambiguousReview: {
+          reviewerAgent: milestoneAgents.join("+"),
+          sourceLabel,
+          isRedTeam: hasRedTeam,
+          outputTail: ambiguousText.slice(-1400),
+        },
+      };
+    }
+
+    this.applyMilestoneReviewVerdict(combinedVerdict, sourceLabel, hasRedTeam);
+    return { changed: true };
+  }
+}
+
+const SNAPSHOT_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".pytest_cache",
+  "dist",
+  "build",
+  "target",
+  "data",
+  ".next",
+  ".nuxt",
+  "coverage",
+  "graphify-out",
+]);
+
+export function snapshotRepoFiles(cwd: string, maxFiles = 2000): Map<string, number> {
+  const out = new Map<string, number>();
+  const root = path.resolve(cwd);
+  const walk = (dir: string, relPrefix: string, depth: number) => {
+    if (depth > 5 || out.size >= maxFiles) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (out.size >= maxFiles) break;
+      if (ent.isSymbolicLink()) continue;
+      const name = ent.name;
+      if (ent.isDirectory()) {
+        if (SNAPSHOT_SKIP_DIRS.has(name)) continue;
+        walk(path.join(dir, name), relPrefix ? `${relPrefix}/${name}` : name, depth + 1);
+      } else if (ent.isFile()) {
+        const rel = relPrefix ? `${relPrefix}/${name}` : name;
+        try {
+          const st = fs.statSync(path.join(dir, name));
+          out.set(rel, st.mtimeMs);
+        } catch {
+          // ignore races
+        }
       }
     }
-    return true;
+  };
+  walk(root, "", 0);
+  return out;
+}
+
+export function diffRepoSnapshots(before: Map<string, number>, after: Map<string, number>): string[] {
+  const changed: string[] = [];
+  for (const [rel, mtime] of after.entries()) {
+    const prev = before.get(rel);
+    if (prev === undefined || prev !== mtime) {
+      changed.push(rel);
+    }
   }
+  return changed;
 }
 
 export interface PiThemeLike {
@@ -1716,21 +1890,30 @@ export function detectChromeAvailability(): { usable: boolean; reason?: string }
 export function formatPhaseStrip(state: WorkflowGateState, theme?: PiThemeLike): string {
   const fg = (color: string, text: string) => (theme?.fg ? theme.fg(color, text) : text);
   const bold = (text: string) => (theme?.bold ? theme.bold(text) : text);
-  const arrow = fg("dim", " → ");
+  const arrow = fg("dim", "→");
   const sep = fg("dim", " · ");
 
   const parts = PHASES.map((phase) => {
     const st = state.phases[phase];
     if (st === "complete") return fg("success", `✓${phase}`);
-    if (st === "active") return fg("accent", bold(`[${phase}]`));
+    if (st === "active") {
+      if (phase === "execute" && state.planTotalTasks > 0) {
+        return fg("accent", bold(`[execute ${state.planCompletedIndices.length}/${state.planTotalTasks}]`));
+      }
+      return fg("accent", bold(`[${phase}]`));
+    }
     return fg("dim", phase);
   });
 
-  const prefix = state.triage ? `${fg("accent", "pi-stack")}${sep}${fg("muted", state.triage.kind)}${sep}` : `${fg("accent", "pi-stack")}${sep}`;
+  const prefix = `${fg("accent", "pi-stack")}${sep}`;
   const flags: string[] = [];
 
-  if (!state.trivialBypass && !state.planApproved && (state.triage?.needsBrainstorm || state.phases.brainstorm !== "pending" || state.phases.plan !== "pending")) {
-    flags.push(fg("warning", state.artifacts.plan ? "awaiting:plan-approval" : "awaiting:design"));
+  if (
+    !state.trivialBypass &&
+    !state.planApproved &&
+    (state.triage?.needsBrainstorm || state.phases.brainstorm !== "pending" || state.phases.plan !== "pending")
+  ) {
+    flags.push(fg("warning", state.artifacts.plan ? "approve:plan" : "approve:design"));
   }
 
   if (state.codeEdited) {
@@ -1739,14 +1922,20 @@ export function formatPhaseStrip(state: WorkflowGateState, theme?: PiThemeLike):
     } else if (state.lastTestFailed) {
       flags.push(fg("error", bold("tests:FAIL")));
     } else {
-      flags.push(fg("warning", "tests:pending"));
+      flags.push(fg("warning", "tests:…"));
     }
     const reviewNeeded = state.triage ? state.triage.needsRedTeam : true;
     if (reviewNeeded) {
-      flags.push(state.reviewed ? fg("success", "review:✓") : fg("warning", "review:pending"));
+      if (state.reviewed) {
+        flags.push(fg("success", "rev:✓"));
+      } else if (state.needsRedTeamRerun) {
+        flags.push(fg("warning", "rev:re-run"));
+      } else {
+        flags.push(fg("warning", "rev:…"));
+      }
     }
     if (state.uiEdited) {
-      flags.push(state.browserVerified ? fg("success", "ui:✓") : fg("warning", "ui:pending"));
+      flags.push(state.browserVerified ? fg("success", "ui:✓") : fg("warning", "ui:…"));
     }
   }
   const suffix = flags.length > 0 ? `${sep}${flags.join(" ")}` : "";
@@ -1999,6 +2188,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
   let initialTaskPrompt = "";
   let lastUserPrompt = "";
   const chromeEnv = detectChromeAvailability();
+  const pendingSubagentSnapshots = new Map<string, { cwd: string; snapshot: Map<string, number> }>();
 
   const hasChromeToolsInstalled = () =>
     chromeEnv.usable && pi.getAllTools().some((t) => t.name.startsWith("chrome_"));
@@ -2279,10 +2469,44 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     },
   });
 
-  // Two-stage Design & Plan approval handoff menus at natural turn boundaries
+  // Two-stage Design & Plan approval + post-fix Red-Team re-run handoff menus at turn boundaries
   pi.on("agent_end", async (_event, ctx) => {
     if (!ctx?.hasUI || typeof ctx?.ui?.select !== "function") return;
-    if (gate.state.trivialBypass || gate.state.planApproved) return;
+    if (gate.state.trivialBypass) return;
+
+    // Stage 3: Unresolved red-team BLOCK after fixes are verified green
+    if (
+      gate.state.planApproved &&
+      gate.state.needsRedTeamRerun &&
+      !gate.state.reviewed &&
+      gate.state.verified &&
+      !gate.state.redTeamRerunPrompted
+    ) {
+      gate.state.redTeamRerunPrompted = true;
+      persistAndSync(ctx);
+      const rerunOpt = "Re-run red-team review on fixes (Recommended)";
+      const acceptOpt = "Accept fixes as-is and finish";
+      const picked = await ctx.ui.select(
+        "Red-team findings were fixed and tests pass — What next?",
+        [rerunOpt, acceptOpt],
+      );
+      if (picked === rerunOpt) {
+        ctx.ui.setEditorText?.(
+          'Re-run subagent({ agent: "red-team" }) against the updated files to verify all prior BLOCK findings are resolved.',
+        );
+        ctx.ui.notify?.("Press Enter to re-run red-team review on your fixes.", "info");
+      } else if (picked === acceptOpt) {
+        gate.state.reviewed = true;
+        gate.state.needsRedTeamRerun = false;
+        gate.advanceForward("review", true);
+        gate.advanceForward("finish", true);
+        persistAndSync(ctx);
+        ctx.ui.notify?.("Accepted fixes — review marked complete.", "info");
+      }
+      return;
+    }
+
+    if (gate.state.planApproved) return;
 
     // Stage 2: Implementation plan saved -> ask how to execute (Subagent-Driven vs Direct vs Revise)
     if (gate.state.artifacts.plan && !gate.state.planPrompted) {
@@ -2345,10 +2569,32 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    const check = gate.checkToolCall(event.toolName, (event.input ?? {}) as Record<string, unknown>, cwd, {
+    const toolInput = (event.input ?? {}) as Record<string, unknown>;
+    const check = gate.checkToolCall(event.toolName, toolInput, cwd, {
       chromeAvailable: hasChromeToolsInstalled(),
     });
-    if (!check) return;
+    if (!check) {
+      // Snapshot repo files before mutating subagent runs so we detect subagent edits in tool_result
+      if (event.toolName === "subagent") {
+        const subCwd = typeof toolInput.cwd === "string" && toolInput.cwd.trim() ? toolInput.cwd.trim() : cwd;
+        const agents: string[] = [];
+        if (typeof toolInput.agent === "string") agents.push(toolInput.agent);
+        if (Array.isArray(toolInput.tasks)) {
+          for (const t of toolInput.tasks) if (t && typeof (t as any).agent === "string") agents.push((t as any).agent);
+        }
+        if (Array.isArray(toolInput.chain)) {
+          for (const c of toolInput.chain) if (c && typeof (c as any).agent === "string") agents.push((c as any).agent);
+        }
+        const hasMutating = agents.some((a) => !isReadOnlyAgent(a, subCwd));
+        if (hasMutating && event.toolCallId) {
+          pendingSubagentSnapshots.set(String(event.toolCallId), {
+            cwd: subCwd,
+            snapshot: snapshotRepoFiles(subCwd),
+          });
+        }
+      }
+      return;
+    }
 
     if (ctx?.hasUI && typeof ctx?.ui?.select === "function") {
       const hasPlan = Boolean(gate.state.artifacts.plan);
@@ -2437,10 +2683,12 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             learnedProfile.uiPaths.push(ambiguousUiCandidate);
             saveLearnedProfile(cwd, learnedProfile);
           }
-          activateChromeToolsOnce(pi, ctx);
-          warnings.push(
-            `ℹ️ WORKFLOW GATE [UI DETECTED]: \`${ambiguousUiCandidate}\` classified as browser UI (${verdict.reason || "visual check needed"}). Chrome tools pinned ON for verification.`,
-          );
+          if (chromeEnv.usable) {
+            activateChromeToolsOnce(pi, ctx);
+            warnings.push(
+              `ℹ️ WORKFLOW GATE [UI DETECTED]: \`${ambiguousUiCandidate}\` classified as browser UI (${verdict.reason || "visual check needed"}). Chrome tools pinned ON for verification.`,
+            );
+          }
         } else if (trustworthy) {
           if (!learnedProfile.nonUiPaths.includes(ambiguousUiCandidate)) {
             learnedProfile.nonUiPaths.push(ambiguousUiCandidate);
@@ -2474,18 +2722,20 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             ? detailsExit
             : undefined;
       const knownCmds = gate.getKnownTestCommands(repoProfile, learnedProfile);
+      const chromeAvail = hasChromeToolsInstalled();
       const { changed, warnings, needsCustomTestJudge } = gate.onBashResult(
         command,
         text,
         isError,
         exitCode,
         knownCmds,
+        { chromeAvailable: chromeAvail },
       );
 
       let extraChanged = false;
       if (needsCustomTestJudge && isExitCodeAuthoritative(command)) {
         if (judgeConfig.criticMode === "off" && gate.state.triage?.verifyMethod === "manual_smoke") {
-          const marked = gate.markVerifiedByJudge(command);
+          const marked = gate.markVerifiedByJudge(command, { chromeAvailable: chromeAvail });
           extraChanged = marked.changed;
           warnings.push(...marked.warnings);
         } else {
@@ -2499,7 +2749,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             repoSummary: repoProfile.summary,
           });
           if (judge.verified) {
-            const marked = gate.markVerifiedByJudge(command);
+            const marked = gate.markVerifiedByJudge(command, { chromeAvailable: chromeAvail });
             extraChanged = marked.changed;
             warnings.push(...marked.warnings);
             if (
@@ -2527,32 +2777,73 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       return;
     }
 
-    if (toolName === "ctx_execute" || toolName === "ctx_batch_execute") {
-      const code = String(input.code ?? "");
-      const looksWrite =
-        isRepoFileWriteBash(code) ||
-        /\b(?:writeFileSync|writeFile|write_text|write_bytes)\s*\(/.test(code) ||
-        /\bopen\s*\([^)]*,\s*["'][wax+]/.test(code);
-      if (looksWrite) {
-        if (this.isAwaitingApproval()) {
-          return {
-            gate: "approval",
-            reason: this.approvalBlockReason(toolName),
-          };
+    if (toolName === "subagent") {
+      let stateChanged = false;
+      const extraWarnings: string[] = [];
+
+      // 1. Diff workspace snapshot for mutating subagents (implementer/worker) so codeEdited & uiEdited stay accurate!
+      const snapKey = event.toolCallId ? String(event.toolCallId) : "";
+      const snapEntry = snapKey ? pendingSubagentSnapshots.get(snapKey) : undefined;
+      if (snapEntry) {
+        pendingSubagentSnapshots.delete(snapKey);
+        const afterSnap = snapshotRepoFiles(snapEntry.cwd);
+        const mutatedFiles = diffRepoSnapshots(snapEntry.snapshot, afterSnap);
+        const branch = gate.state.branchWarned ? null : getCurrentGitBranch(snapEntry.cwd);
+        for (const rel of mutatedFiles) {
+          const mut = gate.onFileMutated(rel, snapEntry.cwd, branch, {
+            hasNextOrNuxt: repoProfile.hasNextOrNuxt,
+            learned: learnedProfile,
+          });
+          if (mut.changed) stateChanged = true;
+          if (mut.ambiguousUiCandidate) {
+            const snippet = readSnippet(snapEntry.cwd, mut.ambiguousUiCandidate, 20);
+            const verdict = await judgeUiFile(ctx, judgeConfig, {
+              filePath: mut.ambiguousUiCandidate,
+              snippet,
+              repoSummary: repoProfile.summary,
+            });
+            const trustworthy = verdict.invoked && !verdict.fallback;
+            if (verdict.isBrowserUi) {
+              gate.state.uiEdited = true;
+              gate.state.browserVerified = false;
+              stateChanged = true;
+              if (trustworthy && !learnedProfile.uiPaths.includes(mut.ambiguousUiCandidate)) {
+                learnedProfile.uiPaths.push(mut.ambiguousUiCandidate);
+                saveLearnedProfile(cwd, learnedProfile);
+              }
+              if (chromeEnv.usable) activateChromeToolsOnce(pi, ctx);
+            } else if (trustworthy && !learnedProfile.nonUiPaths.includes(mut.ambiguousUiCandidate)) {
+              learnedProfile.nonUiPaths.push(mut.ambiguousUiCandidate);
+              saveLearnedProfile(cwd, learnedProfile);
+            }
+          }
         }
-        if (this.needsInitialDecision()) {
-          return {
-            gate: "triage",
-            reason:
-              "⚠️ WORKFLOW GATE [DECISION REQUIRED]: Call workflow_decision({ action: \"triage\", ... }) before writing repo files via ctx_execute.",
-          };
+        if (!isError && gate.hasIncompletePlanTasks()) {
+          extraWarnings.push(
+            `ℹ️ WORKFLOW GATE [PLAN TRACKER]: ${gate.state.planCompletedIndices.length}/${gate.state.planTotalTasks} tasks marked complete — tick off finished task(s) via plan_tracker({ action: "update", index, status: "complete" }).`,
+          );
         }
       }
-    }
 
-    if (toolName === "subagent") {
-      if (gate.onSubagentResult(input, event.details, text, isError)) {
-        persistAndSync(ctx);
+      // 2. Evaluate milestone reviews (and route genuinely ambiguous review prose to Micro-Critic #4)
+      const rev = gate.onSubagentResult(input, event.details, text, isError);
+      if (rev.changed) stateChanged = true;
+      if (rev.ambiguousReview) {
+        const verdictRes = await judgeReviewVerdict(ctx, judgeConfig, {
+          reviewerAgent: rev.ambiguousReview.reviewerAgent,
+          outputTail: rev.ambiguousReview.outputTail,
+        });
+        gate.applyMilestoneReviewVerdict(
+          verdictRes.verdict,
+          rev.ambiguousReview.sourceLabel,
+          rev.ambiguousReview.isRedTeam,
+        );
+        stateChanged = true;
+      }
+
+      if (stateChanged) persistAndSync(ctx);
+      if (extraWarnings.length > 0) {
+        return { content: appendWarnings(event.content as any, extraWarnings) };
       }
       return;
     }
