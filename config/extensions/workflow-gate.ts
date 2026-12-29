@@ -1467,6 +1467,31 @@ export class WorkflowGate {
       }
     }
 
+    if (toolName === "ctx_execute" || toolName === "ctx_batch_execute") {
+      const code = String(input.code ?? "");
+      const looksWrite =
+        isRepoFileWriteBash(code) ||
+        /\b(?:writeFileSync|writeFile|write_text|write_bytes)\s*\(/.test(code) ||
+        /\bopen\s*\([^)]*,\s*["'][wax+]/.test(code);
+      if (looksWrite) {
+        if (this.isAwaitingApproval()) {
+          return {
+            gate: "approval",
+            reason:
+              "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Writing repo files via ctx_execute is locked until the user replies to approve your brainstorm approach. " +
+              "Present your 2–3 approaches with trade-offs and wait for the user's reply.",
+          };
+        }
+        if (this.needsInitialDecision()) {
+          return {
+            gate: "triage",
+            reason:
+              "⚠️ WORKFLOW GATE [DECISION REQUIRED]: Call workflow_decision({ action: \"triage\", ... }) before writing repo files via ctx_execute.",
+          };
+        }
+      }
+    }
+
     if (toolName === "subagent") {
       const requested: string[] = [];
       if (typeof input.agent === "string") requested.push(input.agent);
@@ -1911,19 +1936,20 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         if (ov?.needsRedTeam) decision.needsRedTeam = true;
       };
 
+      let userExplicitOverride = false;
       if (judge.invoked && !judge.approved) {
         if (ctx?.hasUI && typeof ctx?.ui?.select === "function") {
           const choice = await ctx.ui.select(
             `Decision Judge (${judge.modelUsed || "critic"}) flagged shortcut: ${judge.reason}`,
             ["Apply judge's safer workflow", "Override — accept model's shortcut"],
           );
-          if (choice !== "Override — accept model's shortcut") {
-            if (judge.overrides) {
-              applyMonotonicOverrides(judge.overrides);
-            } else if (decision.kind !== "research") {
-              decision.needsBrainstorm = true;
-              decision.needsRedTeam = true;
-            }
+          if (choice === "Override — accept model's shortcut") {
+            userExplicitOverride = true;
+          } else if (judge.overrides) {
+            applyMonotonicOverrides(judge.overrides);
+          } else if (decision.kind !== "research") {
+            decision.needsBrainstorm = true;
+            decision.needsRedTeam = true;
           }
         } else {
           if (judge.overrides) {
@@ -1941,6 +1967,17 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             };
           }
         }
+      }
+
+      // Deterministic invariant: feature, refactor, and ui_only ALWAYS require brainstorm & red-team
+      // even if the user provided a detailed spec (prevents the model or a lenient judge from skipping design approval),
+      // unless the user explicitly clicked Override in the interactive prompt.
+      if (
+        !userExplicitOverride &&
+        (decision.kind === "feature" || decision.kind === "refactor" || decision.kind === "ui_only")
+      ) {
+        decision.needsBrainstorm = true;
+        decision.needsRedTeam = true;
       }
 
       const applied = gate.applyTriageDecision(decision, {
@@ -2058,24 +2095,6 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       return;
     }
 
-    if (toolName === "read") {
-      const rawPath = normalizeToolPath(input.path);
-      if (rawPath) {
-        const resolvedTarget = path.isAbsolute(rawPath)
-          ? path.resolve(rawPath)
-          : path.resolve(cwd, rawPath);
-        const cfgFile = path.join(path.resolve(getAgentDir()), "workflow-gate.json");
-        if (resolvedTarget === cfgFile) {
-          return {
-            gate: "tamper",
-            reason:
-              "⚠️ WORKFLOW GATE [PROTECTED CONFIG]: Reading ~/.pi/agent/workflow-gate.json is blocked because it may store a standalone OpenRouter API key. Use /workflow-critic status instead.",
-          };
-        }
-      }
-      return null;
-    }
-
     if (toolName === "write" || toolName === "edit") {
       if (isError) return;
       const branch = gate.state.branchWarned ? null : getCurrentGitBranch(cwd);
@@ -2189,6 +2208,31 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         persistAndSync(ctx);
       }
       return;
+    }
+
+    if (toolName === "ctx_execute" || toolName === "ctx_batch_execute") {
+      const code = String(input.code ?? "");
+      const looksWrite =
+        isRepoFileWriteBash(code) ||
+        /\b(?:writeFileSync|writeFile|write_text|write_bytes)\s*\(/.test(code) ||
+        /\bopen\s*\([^)]*,\s*["'][wax+]/.test(code);
+      if (looksWrite) {
+        if (this.isAwaitingApproval()) {
+          return {
+            gate: "approval",
+            reason:
+              "⚠️ WORKFLOW GATE [AWAITING APPROVAL]: Writing repo files via ctx_execute is locked until the user replies to approve your brainstorm approach. " +
+              "Present your 2–3 approaches with trade-offs and wait for the user's reply.",
+          };
+        }
+        if (this.needsInitialDecision()) {
+          return {
+            gate: "triage",
+            reason:
+              "⚠️ WORKFLOW GATE [DECISION REQUIRED]: Call workflow_decision({ action: \"triage\", ... }) before writing repo files via ctx_execute.",
+          };
+        }
+      }
     }
 
     if (toolName === "subagent") {
