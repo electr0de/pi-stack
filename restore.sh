@@ -114,18 +114,53 @@ restore_item() {
   fi
 }
 
+is_real_pi_cli() {
+  local bin="$1"
+  [ -n "$bin" ] && [ -x "$bin" ] || return 1
+  local first_line
+  first_line="$("$bin" --version 2>/dev/null | head -n 1 || true)"
+  [[ "$first_line" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || return 1
+  return 0
+}
+
+resolve_pi_bin() {
+  local candidates=()
+  if command -v pi >/dev/null 2>&1; then
+    candidates+=("$(command -v pi)")
+  fi
+  candidates+=("$HOME/.local/bin/pi" "$HOME/.npm-global/bin/pi")
+  if command -v npm >/dev/null 2>&1; then
+    local npm_prefix
+    npm_prefix="$(npm prefix -g 2>/dev/null || true)"
+    [ -n "$npm_prefix" ] && candidates+=("$npm_prefix/bin/pi")
+  fi
+  local cand
+  for cand in "${candidates[@]}"; do
+    if is_real_pi_cli "$cand"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # Remove newly added Pi packages BEFORE restoring settings.json so `pi remove` finds them cleanly
 if [ "$REMOVE_PACKAGES" -eq 1 ] && [ -f "$TRACKING_DIR/added-packages.json" ]; then
-  info "Removing Pi packages newly installed by install.sh..."
-  PI_REMOVE_CWD="$(mktemp -d)"
-  while IFS= read -r pkg <&3; do
-    [ -z "$pkg" ] && continue
-    (cd "$PI_REMOVE_CWD" && pi remove "$pkg" </dev/null) || warn "Could not remove $pkg (may already be absent)"
-  done 3< <(node -e '
-    for (const p of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))) console.log(p);
-  ' "$TRACKING_DIR/added-packages.json")
-  rm -rf "$PI_REMOVE_CWD"
-  PI_REMOVE_CWD=""
+  PI_BIN="$(resolve_pi_bin || true)"
+  if [ -z "$PI_BIN" ]; then
+    warn "Real Pi coding agent CLI not found — skipping package removal (note: /usr/bin/pi may be Linux CLN math utility)"
+  else
+    info "Removing Pi packages newly installed by install.sh..."
+    PI_REMOVE_CWD="$(mktemp -d)"
+    while IFS= read -r pkg <&3; do
+      [ -z "$pkg" ] && continue
+      (cd "$PI_REMOVE_CWD" && "$PI_BIN" remove "$pkg" </dev/null) || warn "Could not remove $pkg (may already be absent)"
+    done 3< <(node -e '
+      for (const p of JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))) console.log(p);
+    ' "$TRACKING_DIR/added-packages.json")
+    rm -rf "$PI_REMOVE_CWD"
+    PI_REMOVE_CWD=""
+  fi
 fi
 
 # Stop & remove local degoog stack if started by install.sh (or if leftover under ~/.pi/agent/degoog)

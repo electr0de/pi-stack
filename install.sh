@@ -275,7 +275,7 @@ CURRENT_STEP="tool-detection"
 WEB_SEARCH_CFG="$(resolve_web_search_cfg)"
 SHELL_RC="$(detect_shell_rc)"
 
-HAS_PI=0; PI_VER="missing"
+HAS_PI=0; PI_VER="missing"; PI_BIN=""; PI_CONFLICT_BIN=""
 HAS_NODE=0; NODE_VER="missing"; NODE_OK=0
 HAS_NPM=0
 HAS_GIT=0; GIT_VER="missing"
@@ -284,7 +284,36 @@ HAS_UV=0; HAS_PIPX=0; HAS_PIP=0
 HAS_GRAPHIFY=0; GRAPHIFY_VER="missing"
 HAS_CHROME=0; CHROME_BIN=""
 
-command -v pi >/dev/null 2>&1 && { HAS_PI=1; PI_VER="$(pi --version 2>/dev/null || echo 'installed')"; }
+is_real_pi_cli() {
+  local bin="$1"
+  [ -n "$bin" ] && [ -x "$bin" ] || return 1
+  local first_line
+  first_line="$("$bin" --version 2>/dev/null | head -n 1 || true)"
+  # Reject Linux CLN math utility (/usr/bin/pi -> "pi (CLN 1.3.7)") and require semver (e.g. 1.10.0)
+  [[ "$first_line" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || return 1
+  return 0
+}
+
+PI_CANDIDATES=()
+if command -v pi >/dev/null 2>&1; then
+  PI_CANDIDATES+=("$(command -v pi)")
+fi
+PI_CANDIDATES+=("$HOME/.local/bin/pi" "$HOME/.npm-global/bin/pi")
+if command -v npm >/dev/null 2>&1; then
+  NPM_PREFIX="$(npm prefix -g 2>/dev/null || true)"
+  [ -n "$NPM_PREFIX" ] && PI_CANDIDATES+=("$NPM_PREFIX/bin/pi")
+fi
+for cand in "${PI_CANDIDATES[@]}"; do
+  if is_real_pi_cli "$cand"; then
+    HAS_PI=1
+    PI_BIN="$cand"
+    PI_VER="$("$cand" --version 2>/dev/null | head -n 1)"
+    break
+  fi
+done
+if [ "$HAS_PI" -eq 0 ] && command -v pi >/dev/null 2>&1; then
+  PI_CONFLICT_BIN="$(command -v pi)"
+fi
 if command -v node >/dev/null 2>&1; then
   HAS_NODE=1
   NODE_VER="$(node -v | sed 's/^v//')"
@@ -431,7 +460,13 @@ echo ""
 echo "==========================================================================="
 echo " Pi Optimized Stack — Environment & Tool Check (Local-First)"
 echo "==========================================================================="
-printf "  %-22s %s\n" "pi CLI:"          "$([ "$HAS_PI" -eq 1 ] && echo "OK ($PI_VER)" || echo "MISSING (required)")"
+if [ "$HAS_PI" -eq 1 ]; then
+  printf "  %-22s %s\n" "pi CLI:" "OK ($PI_VER — $PI_BIN)"
+elif [ -n "$PI_CONFLICT_BIN" ]; then
+  printf "  %-22s %s\n" "pi CLI:" "WRONG BINARY ($PI_CONFLICT_BIN is NOT Pi coding agent — e.g. Linux CLN math utility)"
+else
+  printf "  %-22s %s\n" "pi CLI:" "MISSING (required)"
+fi
 printf "  %-22s %s\n" "Node.js (>=24.15):" "$([ "$HAS_NODE" -eq 1 ] && echo "$([ "$NODE_OK" -eq 1 ] && echo "OK" || echo "WARN - older") ($NODE_VER)" || echo "MISSING (required)")"
 printf "  %-22s %s\n" "npm / npx:"       "$([ "$HAS_NPM" -eq 1 ] && echo "OK" || echo "MISSING (required)")"
 printf "  %-22s %s\n" "git:"             "$([ "$HAS_GIT" -eq 1 ] && echo "OK ($GIT_VER)" || echo "MISSING (required)")"
@@ -452,7 +487,13 @@ echo ""
 
 # Fail fast on missing core requirements BEFORE touching anything
 MISSING_CORE=()
-[ "$HAS_PI" -eq 0 ] && MISSING_CORE+=("pi (npm install -g @earendil-works/pi-coding-agent && pi auth)")
+if [ "$HAS_PI" -eq 0 ]; then
+  if [ -n "$PI_CONFLICT_BIN" ]; then
+    MISSING_CORE+=("pi coding agent ($PI_CONFLICT_BIN is the CLN math utility, not Pi! Install via 'npm install -g @earendil-works/pi-coding-agent' and put npm's global bin before /usr/bin in PATH)")
+  else
+    MISSING_CORE+=("pi (npm install -g @earendil-works/pi-coding-agent && pi auth)")
+  fi
+fi
 [ "$HAS_NODE" -eq 0 ] && MISSING_CORE+=("node >= 24.15.0 (https://nodejs.org/)")
 [ "$HAS_NPM" -eq 0 ] && MISSING_CORE+=("npm / npx (bundled with Node.js)")
 [ "$HAS_GIT" -eq 0 ] && MISSING_CORE+=("git")
@@ -953,7 +994,7 @@ if [ "$SKIP_PACKAGES" -eq 0 ]; then
     else
       info "Installing $pkg..."
       LAST_ERROR_HINT="Check network/npm connectivity and run: pi install $pkg"
-      (cd "$PI_INSTALL_CWD" && pi install "$pkg" </dev/null)
+      (cd "$PI_INSTALL_CWD" && "$PI_BIN" install "$pkg" </dev/null)
     fi
   done
   rm -rf "$PI_INSTALL_CWD"
