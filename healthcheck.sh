@@ -169,7 +169,7 @@ if [ -n "$PI_BIN" ]; then
   elif [ "$PI_MAJ" -gt 1 ] || { [ "$PI_MAJ" -eq 1 ] && [ "$PI_MIN" -ge 6 ]; }; then
     record_check "tools" "PASS" "pi CLI" "$PI_VER ($PI_BIN)"
   else
-    record_check "tools" "WARN" "pi CLI" "$PI_VER is older than recommended 1.6.0 ($PI_BIN)" "Update via: npm install -g @earendil-works/pi-coding-agent"
+    record_check "tools" "WARN" "pi CLI" "$PI_VER is older than recommended 1.6.0 ($PI_BIN)" "Upgrade from legacy @mariozechner/pi-coding-agent: npm uninstall -g @mariozechner/pi-coding-agent && npm install -g @earendil-works/pi-coding-agent"
   fi
 elif [ -n "$PI_PATH_BIN" ]; then
   record_check "tools" "FAIL" "pi CLI" "$PI_PATH_BIN is NOT Pi coding agent (likely Linux CLN math utility)" "Install Pi: npm install -g @earendil-works/pi-coding-agent and put npm's global bin before /usr/bin in PATH"
@@ -344,18 +344,23 @@ if [ -f "$SETTINGS_FILE" ]; then
       out.checks.push(["WARN", "Superpowers gate", "pi-superpowers-plus uses default extensions (workflow-monitor may conflict)", "Re-run ./install.sh to exclude workflow-monitor.ts"]);
     }
 
-    // Check packages on disk under ~/.pi/agent/npm/node_modules
+    // Check packages on disk under ~/.pi/agent/npm/node_modules (Pi 1.x) or global npm root (legacy Pi 0.x)
     const nmRoot = path.join(piDir, "npm", "node_modules");
+    const globalNmRoot = process.argv[3] || "";
     const pkgDirs = required.map((r) => r.replace(/^npm:/, ""));
-    const missingOnDisk = pkgDirs.filter((d) => !fs.existsSync(path.join(nmRoot, d, "package.json")));
+    const hasInPiDir = (d) => fs.existsSync(path.join(nmRoot, d, "package.json"));
+    const hasInGlobal = (d) => Boolean(globalNmRoot) && fs.existsSync(path.join(globalNmRoot, d, "package.json"));
+    const missingOnDisk = pkgDirs.filter((d) => !hasInPiDir(d) && !hasInGlobal(d));
     if (missingOnDisk.length === 0) {
-      out.checks.push(["PASS", "Stack packages (disk)", `${pkgDirs.length}/${pkgDirs.length} present in ~/.pi/agent/npm/node_modules`, ""]);
+      const inPiCount = pkgDirs.filter(hasInPiDir).length;
+      const loc = inPiCount === pkgDirs.length ? "~/.pi/agent/npm/node_modules" : (inPiCount === 0 ? globalNmRoot : "mixed (~/.pi/agent/npm & global npm)");
+      out.checks.push(["PASS", "Stack packages (disk)", `${pkgDirs.length}/${pkgDirs.length} present in ${loc}`, ""]);
     } else {
       out.checks.push(["FAIL", "Stack packages (disk)", `not installed on disk: ${missingOnDisk.join(", ")}`, "Run ./install.sh (without --skip-packages) to install them"]);
     }
 
     console.log(JSON.stringify(out));
-  ' "$SETTINGS_FILE" "$PI_AGENT_DIR")"
+  ' "$SETTINGS_FILE" "$PI_AGENT_DIR" "$(npm root -g 2>/dev/null || true)")"
 
   S_VALID="$(node -e 'console.log(JSON.parse(process.argv[1]).valid ? 1 : 0)' "$SETTINGS_REPORT")"
   if [ "$S_VALID" -eq 0 ]; then
@@ -421,7 +426,7 @@ if [ -f "$PONYTAIL_CFG" ]; then
   PONY_MODE="$(node -e '
     try {
       const d = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-      console.log(d.mode || d.level || "configured");
+      console.log(d.defaultMode || d.mode || d.level || "configured");
     } catch { console.log("__INVALID__"); }
   ' "$PONYTAIL_CFG")"
   if [ "$PONY_MODE" = "__INVALID__" ]; then
