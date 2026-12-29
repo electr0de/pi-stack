@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM docker.io/library/python:3.12-slim
 RUN apt-get update && apt-get install -y \
     libgtk-3-0 libdbus-glib-1-2 libxt6 libx11-xcb1 libasound2 \
     fonts-noto-color-emoji ca-certificates --no-install-recommends \
