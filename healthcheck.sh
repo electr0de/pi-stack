@@ -644,7 +644,12 @@ if [ -f "$WEB_CFG" ]; then
       if (reachable && liveSearch) {
         const st0 = Date.now();
         try {
-          const sr = await fetch(`${baseUrl}/api/search?q=nodejs+lts&limit=3`, { signal: AbortSignal.timeout(12000) });
+          const sr = await fetch(`${baseUrl}/api/search`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ query: "pi coding agent", type: "web", page: 1 }),
+            signal: AbortSignal.timeout(15000),
+          });
           const sms = Date.now() - st0;
           if (sr.ok) {
             const sd = await sr.json();

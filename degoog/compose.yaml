@@ -3,44 +3,6 @@
 #   mkdir -p data && docker compose up -d --build
 
 services:
-  degoog:
-    image: ghcr.io/degoog-org/degoog:latest
-    restart: unless-stopped
-    ports:
-      - "${DEGOOG_HOST_BIND:-127.0.0.1}:${DEGOOG_HOST_PORT:-4444}:4444"
-    volumes:
-      - ./data:/app/data${DEGOOG_DATA_MOUNT_OPTS:-}
-    env_file:
-      - .env
-    environment:
-      DEGOOG_PORT: "4444"
-      DEGOOG_BIND: "0.0.0.0"
-      DEGOOG_DATA_DIR: "/app/data"
-      DEGOOG_SETTINGS_AUTH_ENABLED: "true"
-      DEGOOG_AUTH_REQUIRE_LOGIN: "false"
-      DEGOOG_SETTINGS_PASSWORD_MIN_LENGTH: "16"
-      DEGOOG_POSTGRES_HOST: "postgres"
-      DEGOOG_POSTGRES_PORT: "5432"
-      DEGOOG_POSTGRES_DB: "degoog"
-      DEGOOG_POSTGRES_USER: "degoog"
-      DEGOOG_POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
-      DEGOOG_POSTGRES_SSL: "false"
-      DEGOOG_FLARESOLVERR_URL: "http://flaresolverr:8191"
-      DEGOOG_BROWSERLESS_URL: "http://browserless:3000"
-      DEGOOG_CAMOUFOX_URL: "http://camoufox:3000"
-      DEGOOG_TRUST_PROXY: "true"
-    depends_on:
-      postgres:
-        condition: service_healthy
-      flaresolverr:
-        condition: service_started
-      browserless:
-        condition: service_started
-      camoufox:
-        condition: service_started
-    networks:
-      - degoog-net
-
   postgres:
     image: docker.io/library/postgres:17-alpine
     restart: unless-stopped
@@ -88,6 +50,44 @@ services:
       context: ./camoufox
     restart: unless-stopped
     shm_size: "1gb"
+    networks:
+      - degoog-net
+
+  degoog:
+    image: ghcr.io/degoog-org/degoog:latest
+    restart: unless-stopped
+    ports:
+      - "${DEGOOG_HOST_BIND:-127.0.0.1}:${DEGOOG_HOST_PORT:-4444}:4444"
+    volumes:
+      - ./data:/app/data${DEGOOG_DATA_MOUNT_OPTS:-}
+    env_file:
+      - .env
+    environment:
+      DEGOOG_PORT: "4444"
+      DEGOOG_BIND: "0.0.0.0"
+      DEGOOG_DATA_DIR: "/app/data"
+      DEGOOG_SETTINGS_AUTH_ENABLED: "true"
+      DEGOOG_AUTH_REQUIRE_LOGIN: "false"
+      DEGOOG_SETTINGS_PASSWORD_MIN_LENGTH: "16"
+      DEGOOG_POSTGRES_HOST: "postgres"
+      DEGOOG_POSTGRES_PORT: "5432"
+      DEGOOG_POSTGRES_DB: "degoog"
+      DEGOOG_POSTGRES_USER: "degoog"
+      DEGOOG_POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
+      DEGOOG_POSTGRES_SSL: "false"
+      DEGOOG_FLARESOLVERR_URL: "http://flaresolverr:8191"
+      DEGOOG_BROWSERLESS_URL: "http://browserless:3000"
+      DEGOOG_CAMOUFOX_URL: "http://camoufox:3000"
+      DEGOOG_TRUST_PROXY: "true"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      flaresolverr:
+        condition: service_started
+      browserless:
+        condition: service_started
+      camoufox:
+        condition: service_started
     networks:
       - degoog-net
 

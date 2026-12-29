@@ -1183,6 +1183,8 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
       COMPOSE_UP_LOG="$RUN_BACKUP_DIR/degoog-compose-up.log"
       LAST_ERROR_HINT="Check $COMPOSE_UP_LOG and verify '$CONTAINER_RUNTIME info' + internet access to ghcr.io / docker.io, then re-run ./install.sh."
       printf '1\n' > "$RUN_BACKUP_DIR/started-degoog.txt"
+      # Clear any half-created containers from a previous failed compose attempt
+      (cd "$DEGOOG_COMPOSE_DIR" && "${COMPOSE_CMD[@]}" down --remove-orphans >/dev/null 2>&1 || true)
       if ! (cd "$DEGOOG_COMPOSE_DIR" && "${COMPOSE_CMD[@]}" up -d --build 2>&1 | tee "$COMPOSE_UP_LOG"); then
         err "Failed to build/start local degoog containers. See log: $COMPOSE_UP_LOG"
         exit 1
