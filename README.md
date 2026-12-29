@@ -63,7 +63,7 @@ During `./install.sh`, the setup wizard asks which decision model to use (you ca
   - `"always"` — checks every triage decision.
   - `"off"` — disables LLM judging completely (keeps manifest discovery, scope-drift checks, and interactive prompts).
 - **`criticModel`:**
-  - `"auto-free"` *(default)* — if you have an OpenRouter key in Pi, tries `openrouter/free`, then `google/gemma-4-26b-a4b-it:free`, then `scaledown/toolcall-fast:free` ($0), and falls back to your active session model if OpenRouter is unavailable.
+  - `"auto-free"` *(default)* — uses OpenRouter's free tier (`openrouter/free` → `google/gemma-4-26b-a4b-it:free` → `scaledown/toolcall-fast:free`, $0) via Pi's OpenRouter auth, `OPENROUTER_API_KEY`, or a standalone key entered during `./install.sh` (saved with `0600` permissions in `~/.pi/agent/workflow-gate.json`). Falls back to your active session model if no OpenRouter key is configured.
   - `"active"` — always uses your current session model.
   - `"<provider>/<model-id>"` — pins a specific model (e.g., `"deepseek/deepseek-flash"` or a local model).
 - **`criticTimeoutMs`:** Total time budget in ms (`2000`–`30000`, default `12000`).

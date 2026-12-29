@@ -16,6 +16,7 @@ import {
   type RepoProfile,
 } from "./lib/repo-profile.ts";
 import {
+  getDirectOpenRouterKey,
   judgeCustomTestCommand,
   judgeTriageDecision,
   judgeUiFile,
@@ -1327,6 +1328,24 @@ export class WorkflowGate {
     cwd: string,
     opts?: { chromeAvailable?: boolean },
   ): { gate: "triage" | "brainstorm" | "approval" | "scope_drift" | "verify" | "ui" | "tamper"; reason: string } | null {
+    if (toolName === "read") {
+      const rawPath = normalizeToolPath(input.path);
+      if (rawPath) {
+        const resolvedTarget = path.isAbsolute(rawPath)
+          ? path.resolve(rawPath)
+          : path.resolve(cwd, rawPath);
+        const cfgFile = path.join(path.resolve(getAgentDir()), "workflow-gate.json");
+        if (resolvedTarget === cfgFile) {
+          return {
+            gate: "tamper",
+            reason:
+              "⚠️ WORKFLOW GATE [PROTECTED CONFIG]: Reading ~/.pi/agent/workflow-gate.json is blocked because it may store a standalone OpenRouter API key. Use /workflow-critic status instead.",
+          };
+        }
+      }
+      return null;
+    }
+
     if (toolName === "write" || toolName === "edit") {
       const rawPath = normalizeToolPath(input.path);
       // Prevent self-tampering with workflow-gate config, storage, or extension code!
@@ -2039,6 +2058,24 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       return;
     }
 
+    if (toolName === "read") {
+      const rawPath = normalizeToolPath(input.path);
+      if (rawPath) {
+        const resolvedTarget = path.isAbsolute(rawPath)
+          ? path.resolve(rawPath)
+          : path.resolve(cwd, rawPath);
+        const cfgFile = path.join(path.resolve(getAgentDir()), "workflow-gate.json");
+        if (resolvedTarget === cfgFile) {
+          return {
+            gate: "tamper",
+            reason:
+              "⚠️ WORKFLOW GATE [PROTECTED CONFIG]: Reading ~/.pi/agent/workflow-gate.json is blocked because it may store a standalone OpenRouter API key. Use /workflow-critic status instead.",
+          };
+        }
+      }
+      return null;
+    }
+
     if (toolName === "write" || toolName === "edit") {
       if (isError) return;
       const branch = gate.state.branchWarned ? null : getCurrentGitBranch(cwd);
@@ -2226,8 +2263,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         const candidates = resolveCriticCandidates(ctx?.modelRegistry, ctx?.model, judgeConfig)
           .map((m: any) => `${m.provider}/${m.id}`)
           .join(" -> ");
+        const directTag = getDirectOpenRouterKey(judgeConfig) ? " | directOpenRouterKey=configured" : "";
         ctx?.ui?.notify?.(
-          `Critic mode=${judgeConfig.criticMode} | configured=${judgeConfig.criticModel} | chain=${candidates || "(none)"}`,
+          `Critic mode=${judgeConfig.criticMode} | configured=${judgeConfig.criticModel}${directTag} | chain=${candidates || "(none)"}`,
           "info",
         );
         return;

@@ -61,6 +61,7 @@ DEGOOG_MODE=""         # local | url | public
 DEGOOG_URL_ARG=""
 CRITIC_MODE_ARG=""     # shortcuts-only | always | off
 CRITIC_MODEL_ARG=""    # auto-free | active | provider/model-id
+OPENROUTER_KEY_ARG=""  # optional standalone key for workflow-gate.json (0600)
 DISABLE_UNUSED_BUILTINS=1
 
 usage() {
@@ -589,24 +590,33 @@ if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
   # Decision Model Critic prompt
   if [ -z "$CRITIC_MODE_ARG" ] && [ -z "$CRITIC_MODEL_ARG" ]; then
     HAS_OPENROUTER_AUTH=0
-    if [ -f "$PI_AGENT_DIR/auth.json" ]; then
+    if [ -n "${OPENROUTER_API_KEY:-}" ]; then
+      HAS_OPENROUTER_AUTH=1
+    elif [ -f "$PI_AGENT_DIR/auth.json" ] || [ -f "$PI_AGENT_DIR/workflow-gate.json" ]; then
       HAS_OPENROUTER_AUTH="$(node -e '
+        const fs = require("fs");
+        let found = false;
         try {
-          const a = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-          console.log(a && a.openrouter ? "1" : "0");
-        } catch { console.log("0"); }
-      ' "$PI_AGENT_DIR/auth.json" 2>/dev/null || echo 0)"
+          const a = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          if (a && a.openrouter) found = true;
+        } catch {}
+        try {
+          const w = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          if (w && typeof w.openrouterApiKey === "string" && w.openrouterApiKey.trim()) found = true;
+        } catch {}
+        console.log(found ? "1" : "0");
+      ' "$PI_AGENT_DIR/auth.json" "$PI_AGENT_DIR/workflow-gate.json" 2>/dev/null || echo 0)"
     fi
     echo ""
     echo "Decision Model Critic (checks shortcuts, custom test scripts, and ambiguous UI files):"
     if [ "$HAS_OPENROUTER_AUTH" = "1" ]; then
-      echo "  [1] Auto-free (Default) — OpenRouter free tier detected (falls back to active model)"
+      echo "  [1] OpenRouter free tier (Default) — OpenRouter auth detected (\$0, falls back to active model)"
     else
-      echo "  [1] Auto-free (Default) — uses OpenRouter free tier if added later, otherwise your active model"
+      echo "  [1] OpenRouter free tier (Default) — paste a free OpenRouter API key now, or fall back to active model"
     fi
-    echo "  [2] Active model        — always use your current Pi session model"
-    echo "  [3] Custom model        — provide a specific model (<provider>/<model-id>)"
-    echo "  [4] Off                 — disable LLM critic (keep manifest checks & interactive prompts)"
+    echo "  [2] Active model                   — always use your current Pi session model"
+    echo "  [3] Custom model                   — provide a specific model (<provider>/<model-id>)"
+    echo "  [4] Off                            — disable LLM critic (keep manifest checks & interactive prompts)"
     while true; do
       printf "Choose Decision Model [1]: "
       read -r cm_choice
@@ -615,6 +625,41 @@ if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
         1)
           CRITIC_MODE_ARG="shortcuts-only"
           CRITIC_MODEL_ARG="auto-free"
+          if [ "$HAS_OPENROUTER_AUTH" = "0" ]; then
+            echo ""
+            info "OpenRouter is not configured in Pi yet."
+            printf "Paste a free OpenRouter API key (from https://openrouter.ai/keys, hidden input) or press Enter to skip: "
+            read -rs or_key_in
+            echo ""
+            or_key_in="$(printf '%s' "$or_key_in" | tr -d '[:space:]')"
+            if [ -n "$or_key_in" ]; then
+              info "Verifying OpenRouter API key..."
+              if OPENROUTER_PROBE_KEY="$or_key_in" node -e '
+                (async () => {
+                  try {
+                    const r = await fetch("https://openrouter.ai/api/v1/auth/key", {
+                      headers: { Authorization: "Bearer " + process.env.OPENROUTER_PROBE_KEY },
+                      signal: AbortSignal.timeout(5000),
+                    });
+                    process.exit(r.ok ? 0 : 1);
+                  } catch { process.exit(1); }
+                })();
+              ' >/dev/null 2>&1; then
+                ok "OpenRouter API key verified (will be saved with 0600 permissions in workflow-gate.json)."
+                OPENROUTER_KEY_ARG="$or_key_in"
+              else
+                warn "Could not verify that OpenRouter key right now (network issue or invalid key)."
+                printf "Save it anyway? [y/N]: "
+                read -r save_or_anyway
+                case "$save_or_anyway" in
+                  y|Y|yes|YES) OPENROUTER_KEY_ARG="$or_key_in" ;;
+                  *) info "Skipped saving OpenRouter key — critic will use your active Pi model until configured." ;;
+                esac
+              fi
+            else
+              info "Skipped — critic will fall back to your active Pi model (you can add OPENROUTER_API_KEY later)."
+            fi
+          fi
           break
           ;;
         2)
@@ -1287,17 +1332,20 @@ cp "$CONFIG_DIR/extensions/lib/"*.ts "$PI_AGENT_DIR/extensions/lib/"
 cp "$CONFIG_DIR/skills/research-bridge/SKILL.md" "$PI_AGENT_DIR/skills/research-bridge/SKILL.md"
 cp "$CONFIG_DIR/agents/"*.md "$PI_AGENT_DIR/agents/"
 cp "$CONFIG_DIR/ponytail/config.json" "$PONYTAIL_CFG"
-node -e '
+OPENROUTER_KEY_SAVE="$OPENROUTER_KEY_ARG" node -e '
   const fs = require("fs");
   const [cfgPath, mode, model] = process.argv.slice(1);
   let prev = {};
   try { prev = JSON.parse(fs.readFileSync(cfgPath, "utf8")); } catch {}
+  const key = (process.env.OPENROUTER_KEY_SAVE || prev.openrouterApiKey || "").trim();
   const next = {
     criticMode: mode || prev.criticMode || "shortcuts-only",
     criticModel: model || prev.criticModel || "auto-free",
     criticTimeoutMs: typeof prev.criticTimeoutMs === "number" ? prev.criticTimeoutMs : 12000,
+    ...(key ? { openrouterApiKey: key } : {}),
   };
-  fs.writeFileSync(cfgPath, JSON.stringify(next, null, 2) + "\n");
+  fs.writeFileSync(cfgPath, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
+  try { fs.chmodSync(cfgPath, 0o600); } catch {}
 ' "$PI_AGENT_DIR/workflow-gate.json" "$CRITIC_MODE_ARG" "$CRITIC_MODEL_ARG"
 
 # ---------------------------------------------------------------------------

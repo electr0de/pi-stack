@@ -8,6 +8,7 @@ export interface DecisionJudgeConfig {
   criticMode: CriticMode;
   criticModel: string; // "auto-free" | "<provider>/<modelId>" | "active"
   criticTimeoutMs: number;
+  openrouterApiKey?: string;
 }
 
 export interface TriageDecisionInput {
@@ -95,7 +96,16 @@ export function loadJudgeConfig(): DecisionJudgeConfig {
       Number.isFinite(timeout) && timeout >= 2000 && timeout <= 30000
         ? timeout
         : DEFAULT_CONFIG.criticTimeoutMs;
-    return { criticMode, criticModel, criticTimeoutMs };
+    const openrouterApiKey =
+      typeof raw?.openrouterApiKey === "string" && raw.openrouterApiKey.trim()
+        ? raw.openrouterApiKey.trim()
+        : undefined;
+    return {
+      criticMode,
+      criticModel,
+      criticTimeoutMs,
+      ...(openrouterApiKey ? { openrouterApiKey } : {}),
+    };
   } catch {
     return { ...DEFAULT_CONFIG };
   }
@@ -215,6 +225,44 @@ function extractAssistantText(msg: any): string {
     .trim();
 }
 
+export function getDirectOpenRouterKey(config: DecisionJudgeConfig): string | undefined {
+  const envKey = String(process.env.OPENROUTER_API_KEY || "").trim();
+  if (envKey) return envKey;
+  const cfgKey = String(config.openrouterApiKey || "").trim();
+  return cfgKey || undefined;
+}
+
+async function callOpenRouterDirect(
+  apiKey: string,
+  modelId: string,
+  systemPrompt: string,
+  userPrompt: string,
+  signal: AbortSignal,
+): Promise<Record<string, unknown> | null> {
+  const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+      "X-Title": "pi-stack-workflow-gate",
+    },
+    body: JSON.stringify({
+      model: modelId,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt },
+      ],
+      max_tokens: 256,
+      temperature: 0,
+    }),
+    signal,
+  });
+  if (!res.ok) return null;
+  const payload = (await res.json()) as any;
+  const text = String(payload?.choices?.[0]?.message?.content ?? "").trim();
+  return extractJsonObject(text);
+}
+
 async function callJudgeJson(
   ctx: any,
   config: DecisionJudgeConfig,
@@ -223,12 +271,45 @@ async function callJudgeJson(
   callerSignal?: AbortSignal,
 ): Promise<{ data: Record<string, unknown>; modelUsed: string } | null> {
   const candidates = resolveCriticCandidates(ctx?.modelRegistry, ctx?.model, config);
-  if (candidates.length === 0) return null;
+  const hasRegistryOpenRouter = candidates.some((m) => m.provider === "openrouter");
+  const directKey = !hasRegistryOpenRouter ? getDirectOpenRouterKey(config) : undefined;
+  const wantOpenRouter =
+    config.criticModel === "auto-free" || config.criticModel.startsWith("openrouter/");
+
+  const directModels: string[] = [];
+  if (directKey && wantOpenRouter) {
+    if (config.criticModel.startsWith("openrouter/")) {
+      directModels.push(config.criticModel.slice("openrouter/".length));
+    } else {
+      directModels.push(...OPENROUTER_FREE_CANDIDATES);
+    }
+  }
+
+  if (directModels.length === 0 && candidates.length === 0) return null;
 
   // Shared total deadline across fallback candidates (prevents 4 * 30s = 120s stalls)
   const totalBudgetMs = Math.min(Math.max(config.criticTimeoutMs, 3000), 20000);
   const deadline = Date.now() + totalBudgetMs;
 
+  // 1. Direct OpenRouter API key path (works even when Pi is NOT configured for OpenRouter)
+  for (const modelId of directModels) {
+    if (callerSignal?.aborted) return null;
+    const remaining = deadline - Date.now();
+    if (remaining < 1000) break;
+    const perTryMs = Math.min(remaining, Math.max(4000, Math.floor(totalBudgetMs * 0.7)));
+    const timeoutSig = AbortSignal.timeout(perTryMs);
+    const sig = callerSignal ? AbortSignal.any([callerSignal, timeoutSig]) : timeoutSig;
+    try {
+      const parsed = await callOpenRouterDirect(directKey!, modelId, systemPrompt, userPrompt, sig);
+      if (parsed) {
+        return { data: parsed, modelUsed: `openrouter/${modelId}` };
+      }
+    } catch {
+      if (callerSignal?.aborted) return null;
+    }
+  }
+
+  // 2. Pi ModelRegistry path (uses Pi's configured OpenRouter auth or falls back to active model)
   for (const model of candidates) {
     if (callerSignal?.aborted) return null;
     const remaining = deadline - Date.now();
