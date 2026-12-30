@@ -510,8 +510,10 @@ function isProtectedWorkflowGatePath(rawPath: string, cwd: string, allowExternal
     protectedPaths.push(
       path.join(agentDir, "workflow-gate.json"),
       path.join(agentDir, "workflow-gate"),
+      path.join(agentDir, "hashline-edit.json"),
       path.join(agentDir, "pi-stack"),
       path.join(agentDir, "extensions", "workflow-gate.ts"),
+      path.join(agentDir, "extensions", "hashline-edit.ts"),
       path.join(agentDir, "extensions", "lib"),
     );
   }
@@ -524,19 +526,19 @@ function isBashTamperingWorkflowGate(command: string): boolean {
   const agentDir = getAgentDir();
   const escapedAgentDir = agentDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const agentDirPrefix = `(?:~\\/\\.pi\\/agent|${escapedAgentDir}|\\$HOME\\/\\.pi\\/agent|\\$\\{HOME\\}\\/\\.pi\\/agent)`;
-  // Direct reference to workflow-gate.json anywhere
-  if (/\bworkflow-gate\.json\b/i.test(raw)) return true;
+  // Direct reference to workflow-gate.json or hashline-edit.json anywhere
+  if (/\b(?:workflow-gate|hashline-edit)\.json\b/i.test(raw)) return true;
   // Direct path into agentDir's workflow-gate state/config/extensions/pi-stack contract (excluding external /plans/*.md)
   const sensitivePathRe = new RegExp(
-    `${agentDirPrefix}\\/(?:workflow-gate(?:\\.json)?(?=$|[\\s;|&'"\\)])|workflow-gate\\/(?!.*\\/plans\\/[^\\s;|&]+\\.md\\b)|pi-stack(?=$|[\\s;|&'"\\)\\/])|extensions\\/(?:workflow-gate\\.ts|lib\\b))`,
+    `${agentDirPrefix}\\/(?:workflow-gate(?:\\.json)?(?=$|[\\s;|&'"\\)])|workflow-gate\\/(?!.*\\/plans\\/[^\\s;|&]+\\.md\\b)|hashline-edit\\.json|pi-stack(?=$|[\\s;|&'"\\)\\/])|extensions\\/(?:workflow-gate\\.ts|hashline-edit\\.ts|lib\\b))`,
     "i",
   );
   if (sensitivePathRe.test(raw)) return true;
-  // Chained cd into agentDir followed by touching workflow-gate, pi-stack, or extensions/workflow-gate.ts
+  // Chained cd into agentDir followed by touching workflow-gate, hashline-edit, pi-stack, or extensions/workflow-gate.ts
   const cdAgentRe = new RegExp(`\\bcd\\s+['"]?${agentDirPrefix}\\b`, "i");
   if (
     cdAgentRe.test(raw) &&
-    /(?:workflow-gate(?!\/[^\s;|&]*\/plans\/[^\s;|&]+\.md\b)|pi-stack\b|extensions\/(?:workflow-gate\.ts|lib\b))/i.test(
+    /(?:workflow-gate(?!\/[^\s;|&]*\/plans\/[^\s;|&]+\.md\b)|hashline-edit\.json|pi-stack\b|extensions\/(?:workflow-gate\.ts|hashline-edit\.ts|lib\b))/i.test(
       raw,
     )
   ) {
@@ -2656,7 +2658,7 @@ export class WorkflowGate {
       | "tamper";
     reason: string;
   } | null {
-    if (toolName === "read") {
+    if (toolName === "read" || toolName === "hashline_read") {
       const rawPath = normalizeToolPath(input.path);
       if (rawPath) {
         const realTarget = resolveRealPathSafe(rawPath, cwd);
@@ -2675,7 +2677,7 @@ export class WorkflowGate {
       return null;
     }
 
-    if (toolName === "write" || toolName === "edit") {
+    if (toolName === "write" || toolName === "edit" || toolName === "hashline_edit") {
       const rawPath = normalizeToolPath(input.path);
       // Prevent self-tampering with workflow-gate config, storage, or extension code!
       // Expands ~/ and resolves symlinks before checking protected paths (allowing only non-symlink .md inside external plans/).
@@ -4717,7 +4719,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     const isError = Boolean(event.isError);
     const text = extractText(event.content as any);
 
-    if (toolName === "read") {
+    if (toolName === "read" || toolName === "hashline_read") {
       const readRes = gate.onSkillRead(String(input.path ?? ""), {
         chromeAvailable: hasChromeToolsInstalled(),
         repoProfile,
@@ -4748,7 +4750,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       return;
     }
 
-    if (toolName === "write" || toolName === "edit") {
+    if (toolName === "write" || toolName === "edit" || toolName === "hashline_edit") {
       if (isError) return;
       const branch = gate.state.branchWarned ? null : getCurrentGitBranch(cwd);
       const relForSnippet = toRepoRelative(String(input.path ?? ""), cwd);

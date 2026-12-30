@@ -412,11 +412,11 @@ else
 fi
 
 EXT_MISSING=()
-for f in workflow-gate.ts lazy-browser-tools.ts lib/repo-profile.ts lib/decision-judge.ts; do
+for f in workflow-gate.ts lazy-browser-tools.ts hashline-edit.ts lib/repo-profile.ts lib/decision-judge.ts lib/hashline.ts; do
   [ -s "$PI_AGENT_DIR/extensions/$f" ] || EXT_MISSING+=("$f")
 done
 if [ "${#EXT_MISSING[@]}" -eq 0 ]; then
-  record_check "files" "PASS" "Local extensions" "4/4 present (workflow-gate, lazy-browser-tools, lib/*)"
+  record_check "files" "PASS" "Local extensions" "6/6 present (workflow-gate, lazy-browser-tools, hashline-edit, lib/*)"
 else
   record_check "files" "FAIL" "Local extensions" "missing: ${EXT_MISSING[*]}" "Re-run ./install.sh"
 fi

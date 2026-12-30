@@ -211,6 +211,7 @@ fi
 info "Restoring backed-up files and directories..."
 restore_item "pi/settings.json" "$PI_AGENT_DIR/settings.json"
 restore_item "pi/workflow-gate.json" "$PI_AGENT_DIR/workflow-gate.json"
+restore_item "pi/hashline-edit.json" "$PI_AGENT_DIR/hashline-edit.json"
 WS_CFG_PATH=""
 if [ -f "$BACKUP_DIR/web-search-cfg-path.txt" ]; then
   WS_CFG_PATH="$(cat "$BACKUP_DIR/web-search-cfg-path.txt")"
