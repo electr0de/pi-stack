@@ -1,4 +1,4 @@
-# Self-hosted degoog + Postgres + FlareSolverr + Browserless + Camoufox stack
+# Self-hosted degoog + Postgres + Byparr + Browserless + Camoufox stack
 # Copy .env.example -> .env and set strong passwords before running:
 #   mkdir -p data && docker compose up -d --build
 
@@ -20,13 +20,12 @@ services:
     networks:
       - degoog-net
 
-  flaresolverr:
-    image: ghcr.io/flaresolverr/flaresolverr:latest
+  byparr:
+    image: ghcr.io/thephaseless/byparr:latest
     restart: unless-stopped
+    shm_size: "1gb"
     environment:
-      LOG_LEVEL: info
-      LOG_HTML: "false"
-      CAPTCHA_SOLVER: none
+      LOG_LEVEL: INFO
       TZ: ${TZ:-UTC}
     networks:
       - degoog-net
@@ -75,14 +74,14 @@ services:
       DEGOOG_POSTGRES_USER: "degoog"
       DEGOOG_POSTGRES_PASSWORD: "${POSTGRES_PASSWORD}"
       DEGOOG_POSTGRES_SSL: "false"
-      DEGOOG_FLARESOLVERR_URL: "http://flaresolverr:8191"
+      DEGOOG_FLARESOLVERR_URL: "http://byparr:8191"
       DEGOOG_BROWSERLESS_URL: "http://browserless:3000"
       DEGOOG_CAMOUFOX_URL: "http://camoufox:3000"
       DEGOOG_TRUST_PROXY: "true"
     depends_on:
       postgres:
         condition: service_healthy
-      flaresolverr:
+      byparr:
         condition: service_started
       browserless:
         condition: service_started

@@ -196,7 +196,7 @@ if [ "$REMOVE_EXTRAS" -eq 1 ]; then
         (cd "$DEGOOG_COMPOSE_DIR" && podman compose down -v) && ok "Stopped local degoog stack (podman compose)" || true
       fi
       if [ "$local_rt" != "none" ]; then
-        for cname in degoog-degoog-1 degoog-postgres-1 degoog-flaresolverr-1 degoog-browserless-1 degoog-camoufox-1 degoog_degoog_1 degoog_postgres_1 degoog_flaresolverr_1 degoog_browserless_1 degoog_camoufox_1; do
+        for cname in degoog-degoog-1 degoog-postgres-1 degoog-byparr-1 degoog-flaresolverr-1 degoog-browserless-1 degoog-camoufox-1 degoog_degoog_1 degoog_postgres_1 degoog_byparr_1 degoog_flaresolverr_1 degoog_browserless_1 degoog_camoufox_1; do
           "$local_rt" rm -f "$cname" >/dev/null 2>&1 || true
         done
         "$local_rt" volume rm degoog_postgres-data >/dev/null 2>&1 || true

@@ -631,6 +631,8 @@ if [ -f "$WEB_CFG" ]; then
       const t0 = Date.now();
       let reachable = false;
       let engineCount = null;
+      let realEngineCount = null;
+      let webEngineCount = null;
       let errMsg = "";
       try {
         const r = await fetch(`${baseUrl}/api/engines`, { signal: AbortSignal.timeout(5000) });
@@ -639,6 +641,11 @@ if [ -f "$WEB_CFG" ]; then
           if (Array.isArray(d?.engines)) {
             reachable = true;
             engineCount = d.engines.length;
+            const real = d.engines.filter((e) => e?.id && e.id !== "degoog-engine");
+            realEngineCount = real.length;
+            webEngineCount = real.filter(
+              (e) => Array.isArray(e.searchTypes) && e.searchTypes.includes("web"),
+            ).length;
           }
         } else {
           errMsg = `HTTP ${r.status}`;
@@ -656,8 +663,25 @@ if [ -f "$WEB_CFG" ]; then
       const ms = Date.now() - t0;
 
       if (reachable) {
-        const engNote = engineCount !== null ? `, ${engineCount} engines` : "";
-        checks.push(["PASS", "degoog endpoint", `healthy (${ms}ms${engNote})`, ""]);
+        if (realEngineCount === 0 || webEngineCount === 0) {
+          const fixHint = isLocal
+            ? "Run: node ~/.pi/agent/degoog/bootstrap-degoog.mjs (or ./install.sh --upgrade)"
+            : `Open ${baseUrl}/settings to install and enable search engine extensions`;
+          checks.push([
+            "WARN",
+            "degoog endpoint",
+            `reachable (${ms}ms) but 0 web search engines installed`,
+            fixHint,
+          ]);
+        } else {
+          const engNote =
+            realEngineCount !== null
+              ? `, ${realEngineCount} engines (${webEngineCount} web)`
+              : engineCount !== null
+                ? `, ${engineCount} engines`
+                : "";
+          checks.push(["PASS", "degoog endpoint", `healthy (${ms}ms${engNote})`, ""]);
+        }
       } else {
         const hint = isLocal
           ? "Start local degoog: cd ~/.pi/agent/degoog && docker compose up -d (or podman-compose up -d)"

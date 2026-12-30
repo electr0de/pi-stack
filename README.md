@@ -30,7 +30,7 @@ Non-interactive flags:
 ./install.sh --yes --public-degoog                 # opt out of local containers and use public degoog.org
 ```
 
-Other flags: `--critic-mode <shortcuts-only|always|off>`, `--critic-model <auto-free|active|provider/id>`, `--skip-packages`, `--skip-skills`, `--skip-graphify`, `--skip-web-config`, `--keep-builtins`.
+Other flags: `--upgrade`, `--critic-mode <shortcuts-only|always|off>`, `--critic-model <auto-free|active|provider/id>`, `--skip-packages`, `--skip-skills`, `--skip-graphify`, `--skip-web-config`, `--keep-builtins`.
 
 **Backups and retries:** Your original pre-stack config is saved once as an immutable baseline under `~/.pi/agent/backups/`. If an install fails halfway, re-running `./install.sh` archives and cleans up the leftover artifacts automatically. Local `degoog` will never silently fall back to public `degoog.org` if containers fail.
 
@@ -91,7 +91,7 @@ You can also change this live inside Pi without editing JSON:
 - **Universal skills (`~/.agents/skills/`):** `impeccable` (UI craft, loaded on frontend tasks) and `deep-research` (paired with `~/.pi/agent/skills/research-bridge/`).
 - **Local extensions (`~/.pi/agent/extensions/`):** `workflow-gate.ts` (with `lib/repo-profile.ts` and `lib/decision-judge.ts`) and `lazy-browser-tools.ts`.
 - **Subagents (`~/.pi/agent/agents/`):** `implementer`, `spec-reviewer`, `code-reviewer`, `red-team`, `researcher`, `worker`. All inherit your configured `defaultModel`.
-- **Local search (`~/.pi/agent/degoog/`):** Docker/Podman Compose stack (`degoog`, Postgres 17, FlareSolverr, Browserless Chromium, Camoufox).
+- **Local search (`~/.pi/agent/degoog/`):** Docker/Podman Compose stack (`degoog`, Postgres 17, Byparr, Browserless Chromium, Camoufox) auto-bootstrapped via `bootstrap-degoog.mjs` with all 3 local transports wired and all 29 zero-key official engines + autocomplete/plugins/shortcuts enabled out of the box (`grep '^DEGOOG_SETTINGS_PASSWORDS=' ~/.pi/agent/degoog/.env` for the Settings password).
 
 ## Commands
 
@@ -122,8 +122,8 @@ You can also change this live inside Pi without editing JSON:
 ## Updating
 
 ```bash
-# Update pi-stack configs & extensions:
-git pull origin main && ./install.sh --skip-packages --skip-skills --skip-graphify --skip-web-config
+# Update pi-stack configs, extensions, and local degoog transports/engines:
+git pull origin main && ./install.sh --upgrade
 # Update upstream tools:
 pi update --all
 npx skills update -g

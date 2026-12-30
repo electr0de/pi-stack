@@ -7,7 +7,7 @@ This bundle deploys a private, ad-free [degoog](https://degoog.org) metasearch i
 |---|---|---|
 | `degoog` | `ghcr.io/degoog-org/degoog:latest` | Metasearch server + `/api/search`, `/api/engines`, `/readyz` (port `4444`) |
 | `postgres` | `postgres:17-alpine` | Persistent engine/settings/stats database |
-| `flaresolverr` | `ghcr.io/flaresolverr/flaresolverr:latest` | Challenge solver sidecar |
+| `byparr` | `ghcr.io/thephaseless/byparr:latest` | Modern drop-in FlareSolverr `/v1` challenge solver (stealth browser) |
 | `browserless` | `ghcr.io/browserless/chromium:latest` | Stealth headless Chromium sidecar |
 | `camoufox` | `./camoufox` (built locally) | Anti-detect Firefox (`AsyncCamoufox`) sidecar |
 
@@ -23,7 +23,14 @@ From the root of `pi-stack`:
 ./install.sh --yes
 ```
 
-`install.sh` copies this bundle to `~/.pi/agent/degoog`, detects **Docker vs. rootless Podman** (even if `podman-docker` is installed), sets `PUID`/`PGID` and SELinux `:Z` (`DEGOOG_DATA_MOUNT_OPTS=:Z` on SELinux-enforcing hosts like Fedora/Bazzite), generates randomized `.env` credentials, builds `camoufox`, waits for `/readyz` + a live `/api/search` smoke test, and configures `~/.pi/agent/web-search.json`.
+`install.sh` copies this bundle to `~/.pi/agent/degoog`, detects **Docker vs. rootless Podman** (even if `podman-docker` is installed), sets `PUID`/`PGID` and SELinux `:Z` (`DEGOOG_DATA_MOUNT_OPTS=:Z` on SELinux-enforcing hosts like Fedora/Bazzite), generates randomized `.env` credentials, builds `camoufox`, waits for `/readyz`, runs `bootstrap-degoog.mjs` via `degoog`'s official REST API (wiring Byparr, Browserless, and Camoufox transports, installing & enabling all 29 zero-key official search engines, autocomplete, plugins, and shortcuts, and routing Google through Byparr), verifies non-empty `/api/search` results, and configures `~/.pi/agent/web-search.json`.
+
+To view the generated Settings password on any machine:
+```bash
+grep '^DEGOOG_SETTINGS_PASSWORDS=' ~/.pi/agent/degoog/.env
+```
+
+On an existing install already running `degoog` (including older FlareSolverr installs), re-running `./install.sh --upgrade` upgrades `flaresolverr` → `byparr` cleanly in place (preserving `.env` and Postgres data) and installs/wires any missing transports or engines.
 
 ---
 
@@ -41,9 +48,10 @@ From the root of `pi-stack`:
    #   POSTGRES_PASSWORD=<strong-random-password>
    #   DEGOOG_SETTINGS_PASSWORDS=<at-least-16-char-password>
    ```
-3. Start the stack (first build compiles the `camoufox` image and downloads Firefox):
+3. Start the stack (first build compiles the `camoufox` image and downloads Firefox), then optionally run the bootstrapper to install all 29 zero-key engines + wire the 3 transports automatically:
    ```bash
    docker compose up -d --build
+   node bootstrap-degoog.mjs --url http://127.0.0.1:4444 --env-file ./.env
    ```
 4. Verify readiness from your workstation:
    ```bash

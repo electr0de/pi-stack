@@ -53,6 +53,7 @@ detect_shell_rc() {
 
 DRY_RUN=0
 ASSUME_YES=0
+UPGRADE_MODE=0
 SKIP_PACKAGES=0
 SKIP_SKILLS=0
 SKIP_GRAPHIFY=0
@@ -77,6 +78,9 @@ Options:
   -y, --yes               Non-interactive mode (uses Local-First defaults; fails loudly
                           if Docker/Podman + Compose is missing unless --degoog-url or
                           --public-degoog is passed)
+  --upgrade               Upgrade pi-stack configs, extensions, and subagents in place
+                          (preserves critic settings; also fixes/bootstraps running local
+                          degoog and migrates legacy FlareSolverr to Byparr if present)
   --dry-run               Detect tools, check prior state, and show what would happen
   --auto-degoog           Use local self-hosted degoog on http://127.0.0.1:4444 (default)
   --degoog-url <url>      Point pi-web-access at an existing self-hosted degoog URL
@@ -96,6 +100,13 @@ EOF
 while [ $# -gt 0 ]; do
   case "$1" in
     -y|--yes) ASSUME_YES=1 ;;
+    --upgrade)
+      UPGRADE_MODE=1
+      ASSUME_YES=1
+      SKIP_PACKAGES=1
+      SKIP_SKILLS=1
+      SKIP_GRAPHIFY=1
+      ;;
     --dry-run) DRY_RUN=1 ;;
     --auto-degoog)
       DEGOOG_MODE="local"
@@ -762,9 +773,15 @@ if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
   esac
 else
   # Non-interactive defaults: Local-First!
-  CRITIC_MODE_ARG="${CRITIC_MODE_ARG:-shortcuts-only}"
-  CRITIC_MODEL_ARG="${CRITIC_MODEL_ARG:-auto-free}"
-  if [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ -z "$DEGOOG_MODE" ]; then
+  # Leave CRITIC_MODE_ARG / CRITIC_MODEL_ARG empty unless explicitly passed so existing
+  # workflow-gate.json customizations are preserved on --yes / --upgrade.
+  if [ "$UPGRADE_MODE" -eq 1 ] && [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ -z "$DEGOOG_MODE" ]; then
+    if probe_degoog "http://127.0.0.1:4444" || [ -f "$DEGOOG_COMPOSE_DIR/.env" ]; then
+      DEGOOG_MODE="local"
+    else
+      SKIP_WEB_CONFIG=1
+    fi
+  elif [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ -z "$DEGOOG_MODE" ]; then
     DEGOOG_MODE="local"
   fi
   if [ "$SKIP_WEB_CONFIG" -eq 0 ] && [ "$DEGOOG_MODE" = "local" ] && [ "$CONTAINER_RUNTIME" = "podman" ] && [ ${#COMPOSE_CMD[@]} -eq 0 ] && [ "$CAN_AUTO_PODMAN_COMPOSE" -eq 1 ]; then
@@ -914,7 +931,7 @@ cleanup_degoog_containers() {
     fi
   fi
   if [ "$CONTAINER_RUNTIME" != "none" ] && [ "$RUNTIME_READY" -eq 1 ]; then
-    for cname in degoog-degoog-1 degoog-postgres-1 degoog-flaresolverr-1 degoog-browserless-1 degoog-camoufox-1 degoog_degoog_1 degoog_postgres_1 degoog_flaresolverr_1 degoog_browserless_1 degoog_camoufox_1; do
+    for cname in degoog-degoog-1 degoog-postgres-1 degoog-byparr-1 degoog-flaresolverr-1 degoog-browserless-1 degoog-camoufox-1 degoog_degoog_1 degoog_postgres_1 degoog_byparr_1 degoog_flaresolverr_1 degoog_browserless_1 degoog_camoufox_1; do
       "$CONTAINER_RUNTIME" rm -f "$cname" >/dev/null 2>&1 || true
     done
     local labeled_cids
@@ -1125,9 +1142,117 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
       printf '%s\n' "$PODMAN_COMPOSE_INSTALLER" > "$RUN_BACKUP_DIR/added-podman-compose.txt"
     fi
 
+    bootstrap_local_degoog() {
+      local target_url="$1"
+      local bootstrap_src="$SCRIPT_DIR/degoog/bootstrap-degoog.mjs"
+      local bootstrap_dst="$DEGOOG_COMPOSE_DIR/bootstrap-degoog.mjs"
+      if [ ! -f "$bootstrap_src" ]; then
+        warn "degoog/bootstrap-degoog.mjs not found; skipping automatic engine/transport bootstrap."
+        return 0
+      fi
+      if [ ! -f "$DEGOOG_COMPOSE_DIR/.env" ] && [ -z "${DEGOOG_SETTINGS_PASSWORDS:-}" ]; then
+        info "No $DEGOOG_COMPOSE_DIR/.env found (external local degoog); skipping automatic engine bootstrap."
+        return 0
+      fi
+      mkdir -p "$DEGOOG_COMPOSE_DIR"
+      cp -a "$bootstrap_src" "$bootstrap_dst"
+      chmod +x "$bootstrap_dst" 2>/dev/null || true
+      info "Bootstrapping local degoog (Byparr/Browserless/Camoufox transports + all zero-key engines & options)..."
+      if node "$bootstrap_dst" --url "$target_url" --env-file "$DEGOOG_COMPOSE_DIR/.env"; then
+        ok "Local degoog transports, engines, and defaults configured."
+      else
+        warn "Degoog bootstrap script reported an issue (you can re-run: node $bootstrap_dst)."
+      fi
+    }
+
+    verify_local_degoog_search() {
+      local target_url="$1"
+      local smoke_out
+      smoke_out="$(node -e '
+        (async () => {
+          const baseUrl = process.argv[1];
+          const er = await fetch(`${baseUrl}/api/engines`, { signal: AbortSignal.timeout(6000) });
+          const ed = er.ok ? await er.json() : {};
+          const engines = Array.isArray(ed?.engines) ? ed.engines : [];
+          const realEngines = engines.filter(e => e?.id && e.id !== "degoog-engine");
+          const webIds = realEngines
+            .filter(e => Array.isArray(e.searchTypes) && e.searchTypes.includes("web"))
+            .map(e => e.id);
+          const fastPick = [
+            "degoog-org-official-extensions-duckduckgo-engine",
+            "degoog-org-official-extensions-startpage-engine",
+            "degoog-org-official-extensions-brave-engine",
+            "degoog-org-official-extensions-wikipedia-engine",
+            "degoog-org-official-extensions-ecosia-engine",
+          ].filter(id => webIds.includes(id));
+          const queryEngines = fastPick.length > 0 ? fastPick.slice(0, 3) : webIds.slice(0, 3);
+          const sr = await fetch(`${baseUrl}/api/search`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              query: "pi coding agent",
+              type: "web",
+              page: 1,
+              ...(queryEngines.length > 0 ? { engines: queryEngines } : {}),
+            }),
+            signal: AbortSignal.timeout(20000),
+          });
+          if (!sr.ok) {
+            console.log(`ERR:HTTP ${sr.status} (${realEngines.length} engines)`);
+            process.exit(1);
+          }
+          const sd = await sr.json();
+          const results = Array.isArray(sd?.results) ? sd.results : [];
+          const valid = results.filter(x => typeof x?.url === "string" && /^https?:\/\//.test(x.url));
+          if (realEngines.length === 0 || valid.length === 0) {
+            console.log(`EMPTY:${realEngines.length} engines, ${valid.length} valid results`);
+            process.exit(1);
+          }
+          console.log(`OK:${realEngines.length} engines (${webIds.length} web), ${valid.length} results`);
+        })().catch(e => {
+          console.log(`ERR:${e?.message || e}`);
+          process.exit(1);
+        });
+      ' "$target_url" 2>/dev/null || true)"
+      case "$smoke_out" in
+        OK:*) ok "Live local degoog verified: ${smoke_out#OK:}" ;;
+        *) warn "Local degoog /api/search smoke check incomplete (${smoke_out:-no response}). Re-run: node $DEGOOG_COMPOSE_DIR/bootstrap-degoog.mjs" ;;
+      esac
+    }
+
     if probe_degoog "http://127.0.0.1:4444"; then
       RESOLVED_DEGOOG_URL="http://127.0.0.1:4444"
       ok "Live local degoog already responding at $RESOLVED_DEGOOG_URL"
+
+      # Detect legacy FlareSolverr in existing local degoog compose.yaml and upgrade cleanly to Byparr
+      if [ -f "$DEGOOG_COMPOSE_DIR/compose.yaml" ] && [ -f "$SCRIPT_DIR/degoog/compose.yaml" ] && grep -qE '^[[:space:]]*flaresolverr:' "$DEGOOG_COMPOSE_DIR/compose.yaml" && ! grep -qE '^[[:space:]]*byparr:' "$DEGOOG_COMPOSE_DIR/compose.yaml"; then
+        if [ "$RUNTIME_READY" -eq 1 ] && [ ${#COMPOSE_CMD[@]} -gt 0 ]; then
+          info "Upgrading existing local degoog stack from legacy FlareSolverr to Byparr (preserving .env & Postgres data)..."
+          (cd "$DEGOOG_COMPOSE_DIR" && "${COMPOSE_CMD[@]}" down >/dev/null 2>&1 || true)
+          cp -a "$SCRIPT_DIR/degoog/compose.yaml" "$DEGOOG_COMPOSE_DIR/compose.yaml"
+          cp -a "$SCRIPT_DIR/degoog/.env.example" "$DEGOOG_COMPOSE_DIR/.env.example"
+          for old_fs in degoog-flaresolverr-1 degoog_flaresolverr_1; do
+            "$CONTAINER_RUNTIME" rm -f "$old_fs" >/dev/null 2>&1 || true
+          done
+          if (cd "$DEGOOG_COMPOSE_DIR" && "${COMPOSE_CMD[@]}" up -d 2>&1 | tee "$RUN_BACKUP_DIR/degoog-byparr-upgrade.log"); then
+            info "Waiting for upgraded local degoog /readyz..."
+            for _i in $(seq 1 30); do
+              if probe_degoog "$RESOLVED_DEGOOG_URL"; then
+                ok "Upgraded local degoog with Byparr is live at $RESOLVED_DEGOOG_URL"
+                break
+              fi
+              sleep 2
+            done
+          else
+            warn "Byparr compose upgrade hit an error (see $RUN_BACKUP_DIR/degoog-byparr-upgrade.log); continuing with existing running degoog."
+          fi
+        else
+          warn "Existing local degoog uses legacy FlareSolverr, but container compose is unavailable to upgrade it right now."
+        fi
+      fi
+
+      bootstrap_local_degoog "$RESOLVED_DEGOOG_URL"
+      verify_local_degoog_search "$RESOLVED_DEGOOG_URL"
     else
       if ! check_port_free 4444; then
         LAST_ERROR_HINT="Port 127.0.0.1:4444 is already in use by another process (not responding as degoog /readyz). Stop that service or set a different port, then re-run ./install.sh."
@@ -1147,6 +1272,7 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
       cp -a "$BUNDLED_DEGOOG/compose.yaml" "$DEGOOG_COMPOSE_DIR/compose.yaml"
       cp -a "$BUNDLED_DEGOOG/.env.example" "$DEGOOG_COMPOSE_DIR/.env.example"
       cp -a "$BUNDLED_DEGOOG/camoufox" "$DEGOOG_COMPOSE_DIR/"
+      [ -f "$BUNDLED_DEGOOG/bootstrap-degoog.mjs" ] && cp -a "$BUNDLED_DEGOOG/bootstrap-degoog.mjs" "$DEGOOG_COMPOSE_DIR/bootstrap-degoog.mjs"
 
       DEGOOG_PUID="$(id -u)"
       DEGOOG_PGID="$(id -g)"
@@ -1160,25 +1286,29 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
         MOUNT_OPTS=":Z"
       fi
 
-      node -e '
-        const fs = require("fs");
-        const crypto = require("crypto");
-        const [envPath, puid, pgid, tz, mountOpts] = process.argv.slice(1);
-        const pgPass = crypto.randomBytes(24).toString("hex");
-        const adminPass = crypto.randomBytes(24).toString("hex");
-        const content = [
-          `PUID=${puid}`,
-          `PGID=${pgid}`,
-          `TZ=${tz}`,
-          `DEGOOG_HOST_BIND=127.0.0.1`,
-          `DEGOOG_HOST_PORT=4444`,
-          `DEGOOG_DATA_MOUNT_OPTS=${mountOpts}`,
-          `POSTGRES_PASSWORD=${pgPass}`,
-          `DEGOOG_SETTINGS_PASSWORDS=${adminPass}`,
-        ].join("\n") + "\n";
-        fs.writeFileSync(envPath, content, { mode: 0o600 });
-      ' "$DEGOOG_COMPOSE_DIR/.env" "$DEGOOG_PUID" "$DEGOOG_PGID" "${TZ:-UTC}" "$MOUNT_OPTS"
-      ok "Generated randomized credentials in $DEGOOG_COMPOSE_DIR/.env (SELinux opts: '${MOUNT_OPTS:-none}')"
+      if [ ! -f "$DEGOOG_COMPOSE_DIR/.env" ]; then
+        node -e '
+          const fs = require("fs");
+          const crypto = require("crypto");
+          const [envPath, puid, pgid, tz, mountOpts] = process.argv.slice(1);
+          const pgPass = crypto.randomBytes(24).toString("hex");
+          const adminPass = crypto.randomBytes(24).toString("hex");
+          const content = [
+            `PUID=${puid}`,
+            `PGID=${pgid}`,
+            `TZ=${tz}`,
+            `DEGOOG_HOST_BIND=127.0.0.1`,
+            `DEGOOG_HOST_PORT=4444`,
+            `DEGOOG_DATA_MOUNT_OPTS=${mountOpts}`,
+            `POSTGRES_PASSWORD=${pgPass}`,
+            `DEGOOG_SETTINGS_PASSWORDS=${adminPass}`,
+          ].join("\n") + "\n";
+          fs.writeFileSync(envPath, content, { mode: 0o600 });
+        ' "$DEGOOG_COMPOSE_DIR/.env" "$DEGOOG_PUID" "$DEGOOG_PGID" "${TZ:-UTC}" "$MOUNT_OPTS"
+        ok "Generated randomized credentials in $DEGOOG_COMPOSE_DIR/.env (SELinux opts: '${MOUNT_OPTS:-none}')"
+      else
+        ok "Preserved existing credentials in $DEGOOG_COMPOSE_DIR/.env"
+      fi
 
       COMPOSE_UP_LOG="$RUN_BACKUP_DIR/degoog-compose-up.log"
       LAST_ERROR_HINT="Check $COMPOSE_UP_LOG and verify '$CONTAINER_RUNTIME info' + internet access to ghcr.io / docker.io, then re-run ./install.sh."
@@ -1220,24 +1350,8 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
         exit 1
       fi
 
-      # Live search API smoke check
-      if ! node -e '
-        (async () => {
-          const r = await fetch("http://127.0.0.1:4444/api/search", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ query: "pi coding agent", type: "web", page: 1 }),
-            signal: AbortSignal.timeout(15000),
-          });
-          if (!r.ok) process.exit(1);
-          const d = await r.json();
-          process.exit(Array.isArray(d?.results) ? 0 : 1);
-        })();
-      '; then
-        warn "/readyz is up, but /api/search smoke test returned non-OK (engines may still be initializing)."
-      else
-        ok "Live local degoog /api/search smoke check passed!"
-      fi
+      bootstrap_local_degoog "$RESOLVED_DEGOOG_URL"
+      verify_local_degoog_search "$RESOLVED_DEGOOG_URL"
     fi
   elif [ "$DEGOOG_MODE" = "url" ]; then
     RESOLVED_DEGOOG_URL="$DEGOOG_URL_ARG"
@@ -1265,9 +1379,13 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
           const preferred = [
             "degoog-org-official-extensions-duckduckgo-engine",
             "degoog-org-official-extensions-startpage-engine",
+            "degoog-org-official-extensions-brave-engine",
+            "degoog-org-official-extensions-bing-engine",
+            "degoog-org-official-extensions-ecosia-engine",
+            "degoog-org-official-extensions-wikipedia-engine",
+            "degoog-org-official-extensions-hacker-news-engine",
             "keenableai-degoog-store-keenable-engine",
-            "redue-wq-macrogem-web-suite-yep-engine",
-            "degoog-org-official-extensions-wikipedia-engine"
+            "redue-wq-macrogem-web-suite-yep-engine"
           ].filter(id => web.includes(id));
           if (preferred.length >= 2) console.log(JSON.stringify(preferred));
         } catch {}
@@ -1481,6 +1599,22 @@ write_state_json "installed" "" ""
 INSTALL_COMPLETE=1
 
 WEB_STATUS_LINE="$( [ "$SKIP_WEB_CONFIG" -eq 1 ] && echo "skipped (--skip-web-config)" || echo "$WEB_SEARCH_CFG (provider: degoog${RESOLVED_DEGOOG_URL:+, endpoint: $RESOLVED_DEGOOG_URL})" )"
+EFFECTIVE_CRITIC_SUMMARY="$(node -e '
+  const fs = require("fs");
+  try {
+    const c = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    console.log(`mode: ${c.criticMode || "shortcuts-only"}, model: ${c.criticModel || "auto-free"}`);
+  } catch {
+    console.log("mode: shortcuts-only, model: auto-free");
+  }
+' "$PI_AGENT_DIR/workflow-gate.json" 2>/dev/null || echo "mode: shortcuts-only, model: auto-free")"
+LOCAL_DEGOOG_HINT=""
+if [ "$RESOLVED_DEGOOG_URL" = "http://127.0.0.1:4444" ] && [ -f "$DEGOOG_COMPOSE_DIR/.env" ]; then
+  LOCAL_DEGOOG_HINT="
+Local degoog UI & Settings:
+  http://127.0.0.1:4444  (password: grep '^DEGOOG_SETTINGS_PASSWORDS=' $DEGOOG_COMPOSE_DIR/.env)
+"
+fi
 
 cat <<EOF
 
@@ -1493,9 +1627,9 @@ Baseline backup (original pre-stack setup):
 
 Web search config:
   $WEB_STATUS_LINE
-
+${LOCAL_DEGOOG_HINT}
 Decision model config:
-  $PI_AGENT_DIR/workflow-gate.json (mode: $CRITIC_MODE_ARG, model: $CRITIC_MODEL_ARG)
+  $PI_AGENT_DIR/workflow-gate.json ($EFFECTIVE_CRITIC_SUMMARY)
 
 IMPORTANT — Graphify is per-repo opt-in (NOT active globally by default):
   To activate Graphify in any project, open Pi in that repo and run:
