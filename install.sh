@@ -877,6 +877,7 @@ backup_item() {
 info "Saving backup snapshot to: $RUN_BACKUP_DIR"
 backup_item "$PI_AGENT_DIR/settings.json" "pi/settings.json"
 backup_item "$PI_AGENT_DIR/workflow-gate.json" "pi/workflow-gate.json"
+backup_item "$PI_AGENT_DIR/hashline-edit.json" "pi/hashline-edit.json"
 backup_item "$WEB_SEARCH_CFG" "pi/web-search.json"
 printf '%s\n' "$WEB_SEARCH_CFG" > "$RUN_BACKUP_DIR/web-search-cfg-path.txt"
 backup_item "$PI_AGENT_DIR/SYSTEM.md" "pi/SYSTEM.md"
@@ -964,8 +965,10 @@ if [ "$PRIOR_STATUS" = "failed" ] || [ "$PRIOR_STATUS" = "in_progress" ] || [ "$
     "$PI_AGENT_DIR/pi-stack" \
     "$PI_AGENT_DIR/extensions/lazy-browser-tools.ts" \
     "$PI_AGENT_DIR/extensions/workflow-gate.ts" \
+    "$PI_AGENT_DIR/extensions/hashline-edit.ts" \
     "$PI_AGENT_DIR/extensions/lib" \
     "$PI_AGENT_DIR/workflow-gate.json" \
+    "$PI_AGENT_DIR/hashline-edit.json" \
     "$PI_AGENT_DIR/skills/research-bridge" \
     "$PI_AGENT_DIR/agents" \
     "$PONYTAIL_CFG" \
@@ -1563,8 +1566,14 @@ fi
 cp "$CONFIG_DIR/pi-stack/SYSTEM_CONTRACT.md" "$PI_AGENT_DIR/pi-stack/SYSTEM_CONTRACT.md"
 cp "$CONFIG_DIR/extensions/lazy-browser-tools.ts" "$PI_AGENT_DIR/extensions/lazy-browser-tools.ts"
 cp "$CONFIG_DIR/extensions/workflow-gate.ts" "$PI_AGENT_DIR/extensions/workflow-gate.ts"
+cp "$CONFIG_DIR/extensions/hashline-edit.ts" "$PI_AGENT_DIR/extensions/hashline-edit.ts"
 cp "$CONFIG_DIR/extensions/lib/"*.ts "$PI_AGENT_DIR/extensions/lib/"
 cp "$CONFIG_DIR/skills/research-bridge/SKILL.md" "$PI_AGENT_DIR/skills/research-bridge/SKILL.md"
+
+# hashline-edit.json: fresh install enables Hashline by default; --upgrade preserves user's toggle!
+if [ "$UPGRADE_MODE" -eq 0 ] || [ ! -f "$PI_AGENT_DIR/hashline-edit.json" ]; then
+  printf '{\n  "enabled": true\n}\n' > "$PI_AGENT_DIR/hashline-edit.json"
+fi
 
 # Subagent role files: fresh install writes clean copies; --upgrade updates role prompts
 # while preserving any user-pinned `model:` frontmatter line on each bundled role!

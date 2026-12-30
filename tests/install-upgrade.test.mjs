@@ -88,8 +88,13 @@ describe("install.sh clean fresh install vs user-preserving --upgrade & restore.
     const freshSettings = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "settings.json"), "utf8"));
     assert.equal(freshSettings.defaultProvider, "my-provider");
     assert.equal(freshSettings.defaultModel, "my-model");
+    const freshHashline = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "hashline-edit.json"), "utf8"));
+    assert.equal(freshHashline.enabled, true);
+    assert.equal(fs.existsSync(path.join(sb.agentDir, "extensions", "hashline-edit.ts")), true);
+    assert.equal(fs.existsSync(path.join(sb.agentDir, "extensions", "lib", "hashline.ts")), true);
 
-    // 2. User customizes global AGENTS.md, APPEND_SYSTEM.md, ponytail, red-team model, custom agent, workflow-gate.json, web-search.json
+    // 2. User customizes global AGENTS.md, APPEND_SYSTEM.md, ponytail, red-team model, custom agent, workflow-gate.json, hashline-edit.json, web-search.json
+    fs.writeFileSync(path.join(sb.agentDir, "hashline-edit.json"), JSON.stringify({ enabled: false }), "utf8");
     fs.writeFileSync(path.join(sb.agentDir, "AGENTS.md"), "# My Personal Global Rules\n- Always answer concisely.\n", "utf8");
     fs.writeFileSync(path.join(sb.agentDir, "APPEND_SYSTEM.md"), "# My Extra System Note\n", "utf8");
     fs.writeFileSync(
@@ -171,6 +176,10 @@ describe("install.sh clean fresh install vs user-preserving --upgrade & restore.
     assert.equal(upgradedWg.openrouterApiKey, "sk-or-test-dummy-key");
     assert.equal(upgradedWg.customUserFlag, true);
 
+    // hashline-edit.json preserved user's off toggle on --upgrade!
+    const upgradedHashline = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "hashline-edit.json"), "utf8"));
+    assert.equal(upgradedHashline.enabled, false);
+
     // web-search.json untouched on --upgrade --skip-web-config
     const upgradedWs = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "web-search.json"), "utf8"));
     assert.equal(upgradedWs.degoogBaseUrl, "http://10.20.30.40:4444");
@@ -190,6 +199,7 @@ describe("install.sh clean fresh install vs user-preserving --upgrade & restore.
     assert.equal(fs.readFileSync(path.join(sb.agentDir, "APPEND_SYSTEM.md"), "utf8"), "OLD APPEND\n");
     assert.equal(fs.readFileSync(path.join(sb.agentDir, "AGENTS.md"), "utf8"), "OLD AGENTS\n");
     assert.equal(fs.existsSync(path.join(sb.agentDir, "pi-stack")), false);
+    assert.equal(fs.existsSync(path.join(sb.agentDir, "hashline-edit.json")), false);
   });
 
   test("--upgrade migrates unmodified legacy pi-stack AGENTS.md/APPEND_SYSTEM.md while keeping customized ones", () => {
