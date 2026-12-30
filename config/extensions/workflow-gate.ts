@@ -20,6 +20,7 @@ import {
   judgeAmbiguousTestOutput,
   judgeCustomTestCommand,
   judgeExecutionStrategy,
+  judgeExitIntent,
   judgeReviewVerdict,
   judgeTriageDecision,
   judgeUiFile,
@@ -70,11 +71,33 @@ export interface WorkflowGateState {
   needsRedTeamRerun?: boolean;
   redTeamRerunPrompted?: boolean;
   completionPrompted?: boolean;
+  lastExitPromptSignature?: string;
   trivialBypass?: boolean;
   planTotalTasks: number;
   planCompletedIndices: number[];
   lastTestCommand?: string;
   lastReviewSource?: string;
+}
+
+export type ReadinessGapKind =
+  | "incomplete_tasks"
+  | "unverified_tests"
+  | "unverified_ui"
+  | "red_team_rerun"
+  | "review_required";
+
+export interface ReadinessGap {
+  kind: ReadinessGapKind;
+  label: string;
+  actionHint: string;
+  blockingForCommit: boolean;
+  blockingForIntegration: boolean;
+}
+
+export interface ExitReadiness {
+  ready: boolean;
+  readyForCommit: boolean;
+  gaps: ReadinessGap[];
 }
 
 const VALID_STATUSES = new Set<PhaseStatus>(["pending", "active", "complete"]);
@@ -333,6 +356,9 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
   }
   if (typeof obj.lastTestCommand === "string") base.lastTestCommand = obj.lastTestCommand.slice(0, 120);
   if (typeof obj.lastReviewSource === "string") base.lastReviewSource = obj.lastReviewSource.slice(0, 120);
+  if (typeof obj.lastExitPromptSignature === "string" && obj.lastExitPromptSignature.trim()) {
+    base.lastExitPromptSignature = obj.lastExitPromptSignature.slice(0, 160);
+  }
 
   return base;
 }
@@ -661,6 +687,27 @@ function hasUnquotedOrFallback(command: string): boolean {
   return false;
 }
 
+const BROWSER_E2E_HEAD_PATTERNS: RegExp[] = [
+  /^(?:\S*\/)?(?:npx|pnpm\s+exec|bunx)\s+(?:playwright\s+test|cypress\s+run|wdio)(?:\s|$)/i,
+  /^(?:\S*\/)?(?:playwright\s+test|cypress\s+run|wdio)(?:\s|$)/i,
+];
+
+export function isBrowserE2eCommand(
+  command: string,
+  extraKnownBrowserCommands: readonly string[] = [],
+): boolean {
+  const segments = splitCommandSegments(String(command || ""));
+  for (const seg of segments) {
+    const { stage } = firstPipeStage(seg);
+    if (!stage) continue;
+    const unquoted = stripQuotesAndComments(stage);
+    if (!unquoted || NON_EXEC_TEST_FLAGS.test(unquoted)) continue;
+    if (matchesCustomTestCommand(unquoted, extraKnownBrowserCommands)) return true;
+    if (BROWSER_E2E_HEAD_PATTERNS.some((re) => re.test(unquoted))) return true;
+  }
+  return false;
+}
+
 export function isTestCommand(command: string, extraKnownCommands: readonly string[] = []): boolean {
   const segments = splitCommandSegments(String(command || ""));
   for (const seg of segments) {
@@ -862,7 +909,7 @@ export function classifyReviewVerdict(text: string, exitCode?: number): "pass" |
   return classifyReviewVerdictDetailed(text, exitCode) === "pass" ? "pass" : "block";
 }
 
-export type GitGateAction = "commit" | "push" | "merge" | "pr" | null;
+export type GitGateAction = "commit" | "push" | "merge" | "pr" | "release" | null;
 
 export function detectGitGateAction(command: string): GitGateAction {
   const segments = splitCommandSegments(String(command || ""));
@@ -872,6 +919,7 @@ export function detectGitGateAction(command: string): GitGateAction {
     push: 2,
     merge: 3,
     pr: 4,
+    release: 5,
   };
 
   for (const seg of segments) {
@@ -880,7 +928,24 @@ export function detectGitGateAction(command: string): GitGateAction {
     if (!unquoted) continue;
 
     let action: GitGateAction = null;
-    if (/^gh\s+pr\s+create(?:\s|$)/.test(unquoted) && !/(?:^|\s)--dry-run(?:\s|$)/.test(unquoted)) {
+    if (
+      /^(?:npm|pnpm|yarn|cargo|poetry)\s+publish(?:\s|$)/.test(unquoted) &&
+      !/(?:^|\s)--dry-run(?:\s|$)/.test(unquoted)
+    ) {
+      action = "release";
+    } else if (/^twine\s+upload(?:\s|$)/.test(unquoted) && !/(?:^|\s)--dry-run(?:\s|$)/.test(unquoted)) {
+      action = "release";
+    } else if (
+      /^git\s+(?:-[a-zA-Z]\s+\S+\s+)*tag\s+/.test(unquoted) &&
+      !/(?:^|\s)(?:-l|--list|-d|--delete|-v|--verify|--contains|--points-at|--merged|--no-merged|--sort|--format(?:=\S+)?|-n\d*)(?:\s|$)/.test(
+        unquoted,
+      )
+    ) {
+      action = "release";
+    } else if (
+      /^(?:gh\s+pr|glab\s+mr)\s+create(?:\s|$)/.test(unquoted) &&
+      !/(?:^|\s)--dry-run(?:\s|$)/.test(unquoted)
+    ) {
       action = "pr";
     } else if (
       /^git\s+(?:-[a-zA-Z]\s+\S+\s+)*merge(?:\s|$)/.test(unquoted) &&
@@ -1202,6 +1267,7 @@ export class WorkflowGate {
     this.state.verified = false;
     this.state.reviewed = false;
     this.state.completionPrompted = false;
+    this.state.lastExitPromptSignature = undefined;
     if (this.state.phases.verify === "complete" || this.state.phases.verify === "active") {
       this.state.phases.verify = "pending";
     }
@@ -1319,16 +1385,107 @@ export class WorkflowGate {
     return this.advanceForward(phase, false) || changed;
   }
 
-  onSkillRead(rawPath: string): boolean {
+  evaluateExitReadiness(opts?: { chromeAvailable?: boolean }): ExitReadiness {
+    if (
+      this.state.trivialBypass ||
+      !this.state.codeEdited ||
+      this.state.triage?.kind === "research"
+    ) {
+      return { ready: true, readyForCommit: true, gaps: [] };
+    }
+
+    const gaps: ReadinessGap[] = [];
+    const chromeAvailable = opts?.chromeAvailable !== false;
+
+    if (this.hasIncompletePlanTasks()) {
+      const done = this.state.planCompletedIndices.length;
+      const total = this.state.planTotalTasks;
+      gaps.push({
+        kind: "incomplete_tasks",
+        label: `${done}/${total} plan tasks complete`,
+        actionHint:
+          'Complete remaining tasks and update plan_tracker({ action: "update", index, status: "complete" }).',
+        blockingForCommit: false,
+        blockingForIntegration: true,
+      });
+    }
+
+    const verifyNeeded = this.state.triage?.verifyMethod !== "none_docs";
+    if (verifyNeeded && !this.state.verified) {
+      const cmd = this.state.triage?.testCommand || "your test/verification suite";
+      gaps.push({
+        kind: "unverified_tests",
+        label: "tests unverified",
+        actionHint: `Run \`${cmd}\` via native bash and observe 0 failures.`,
+        blockingForCommit: true,
+        blockingForIntegration: true,
+      });
+    }
+
+    const needsUi = this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
+    if (needsUi && chromeAvailable && !this.state.browserVerified) {
+      gaps.push({
+        kind: "unverified_ui",
+        label: "browser UI unverified",
+        actionHint:
+          "Verify rendered UI + 0 console errors via chrome_navigate + chrome_snapshot/chrome_execute_js (or a passing headless browser smoke test).",
+        blockingForCommit: this.state.uiEdited,
+        blockingForIntegration: true,
+      });
+    }
+
+    const needsReview = this.state.triage
+      ? this.state.triage.needsRedTeam
+      : this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending";
+    if (needsReview && !this.state.reviewed) {
+      if (this.state.needsRedTeamRerun) {
+        gaps.push({
+          kind: "red_team_rerun",
+          label: "red-team re-run required (prior BLOCK)",
+          actionHint:
+            'Re-dispatch subagent({ agent: "red-team", task: "...", cwd: "..." }) against your updated diff and obtain Verdict: PASS.',
+          blockingForCommit: false,
+          blockingForIntegration: true,
+        });
+      } else {
+        gaps.push({
+          kind: "review_required",
+          label: "red-team review pending",
+          actionHint:
+            'Dispatch subagent({ agent: "red-team", task: "...", cwd: "..." }) against your diff and callers and obtain Verdict: PASS.',
+          blockingForCommit: false,
+          blockingForIntegration: true,
+        });
+      }
+    }
+
+    const readyForCommit = !gaps.some((g) => g.blockingForCommit);
+    return { ready: gaps.length === 0, readyForCommit, gaps };
+  }
+
+  onSkillRead(
+    rawPath: string,
+    opts?: { chromeAvailable?: boolean },
+  ): { changed: boolean; warning?: string } {
     const skill = parseSkillFromReadPath(rawPath);
-    if (!skill) return false;
+    if (!skill) return { changed: false };
     const phase = SKILL_TO_PHASE[skill];
-    if (!phase) return false;
+    if (!phase) return { changed: false };
     if (skill === "systematic-debugging" && this.state.phases.brainstorm === "pending") {
       this.state.brainstormApproved = true;
       this.state.planApproved = true;
     }
-    return this.advanceForward(phase, false);
+    if (phase === "finish" && !this.state.trivialBypass && this.state.codeEdited) {
+      const readiness = this.evaluateExitReadiness(opts);
+      if (!readiness.ready) {
+        const summary = readiness.gaps.map((g) => `${g.label} (${g.actionHint})`).join("; ");
+        return {
+          changed: false,
+          warning: `⚠️ WORKFLOW GATE [NOT READY TO FINISH]: You loaded \`${skill}\`, but exit readiness gates are still incomplete: ${summary} Complete these BEFORE prompting the user to merge or running git merge/push/pr.`,
+        };
+      }
+    }
+    return { changed: this.advanceForward(phase, false) };
   }
 
   onFileMutated(
@@ -1537,12 +1694,15 @@ export class WorkflowGate {
 
   markVerifiedByJudge(
     command: string,
-    opts?: { chromeAvailable?: boolean },
+    opts?: { chromeAvailable?: boolean; verifiedBrowserUi?: boolean },
   ): { changed: boolean; warnings: string[] } {
     this.state.testRunSeen = true;
     this.state.lastTestCommand = sanitizeCommandSummary(command);
     this.state.verified = true;
     this.state.lastTestFailed = false;
+    if (opts?.verifiedBrowserUi) {
+      this.state.browserVerified = true;
+    }
     if (!this.hasIncompletePlanTasks()) {
       this.advanceForward("verify", true);
     }
@@ -1555,7 +1715,7 @@ export class WorkflowGate {
     isError: boolean,
     exitCode?: number,
     extraKnownCommands: readonly string[] = [],
-    opts?: { chromeAvailable?: boolean },
+    opts?: { chromeAvailable?: boolean; extraKnownBrowserCommands?: readonly string[] },
   ): {
     changed: boolean;
     warnings: string[];
@@ -1566,7 +1726,9 @@ export class WorkflowGate {
     let changed = false;
     let needsAmbiguousTestJudge = false;
 
-    const recognizedTest = isTestCommand(command, extraKnownCommands);
+    const knownBrowserCmds = opts?.extraKnownBrowserCommands || [];
+    const recognizedBrowserE2e = isBrowserE2eCommand(command, knownBrowserCmds);
+    const recognizedTest = recognizedBrowserE2e || isTestCommand(command, extraKnownCommands);
     const hasFallbackChain = hasUnquotedOrFallback(command);
     if (recognizedTest && !hasFallbackChain) {
       this.state.testRunSeen = true;
@@ -1580,6 +1742,9 @@ export class WorkflowGate {
       if (outcome === "pass") {
         this.state.verified = true;
         this.state.lastTestFailed = false;
+        if (recognizedBrowserE2e) {
+          this.state.browserVerified = true;
+        }
         if (!this.hasIncompletePlanTasks()) {
           this.advanceForward("verify", true);
         }
@@ -1615,7 +1780,7 @@ export class WorkflowGate {
       const reviewNeeded = this.state.triage ? this.state.triage.needsRedTeam : true;
       if (
         reviewNeeded &&
-        (gateAction === "merge" || gateAction === "pr" || gateAction === "push") &&
+        (gateAction === "merge" || gateAction === "pr" || gateAction === "push" || gateAction === "release") &&
         this.state.codeEdited &&
         !this.state.reviewed
       ) {
@@ -1624,7 +1789,7 @@ export class WorkflowGate {
         );
       }
       if (
-        (gateAction === "merge" || gateAction === "pr") &&
+        (gateAction === "merge" || gateAction === "pr" || gateAction === "release") &&
         !isError &&
         exitCode === 0 &&
         this.state.verified &&
@@ -1636,14 +1801,23 @@ export class WorkflowGate {
     }
 
     // If unrecognized command exited 0 cleanly after edits (and isn't a no-op or git command),
-    // flag it so the extension can ask the Tier-2 Decision Judge whether it genuinely verified the code!
+    // flag it so the extension can ask the Tier-2 Decision Judge whether it genuinely verified the code
+    // (or ran a headless browser UI smoke harness when UI verification is still pending!).
+    const needsUiStill =
+      (this.state.uiEdited || this.state.triage?.needsBrowserVerify === true) &&
+      !this.state.browserVerified;
+    const looksBrowserSmoke =
+      needsUiStill &&
+      /\b(?:smoke|e2e|ui|browser|chromium|chrome|playwright|puppeteer|electron|cypress|headless|console\s+errors?|page\s+errors?)\b/i.test(
+        `${command}\n${output.slice(-600)}`,
+      );
     const needsCustomTestJudge =
       !recognizedTest &&
       !gateAction &&
       !isError &&
       exitCode === 0 &&
       this.state.codeEdited &&
-      !this.state.verified &&
+      (!this.state.verified || looksBrowserSmoke) &&
       !isNoOpCommand(command) &&
       !isRepoFileWriteBash(command);
 
@@ -1745,12 +1919,108 @@ export class WorkflowGate {
     return null;
   }
 
+  private checkGitOrIntegrationCommand(
+    command: string,
+    cwd: string,
+    opts?: { chromeAvailable?: boolean; forbidsCommits?: boolean },
+  ): {
+    gate: "verify" | "ui" | "review" | "incomplete_tasks" | "forbids_commits";
+    reason: string;
+  } | null {
+    const gateAction = detectGitGateAction(command);
+    if (!gateAction) return null;
+
+    if (gateAction === "commit" && opts?.forbidsCommits) {
+      return {
+        gate: "forbids_commits",
+        reason:
+          "⚠️ WORKFLOW GATE [COMMITS FORBIDDEN]: Blocked `git commit` because repo AGENTS.md forbids committing changes unless explicitly requested by the user.",
+      };
+    }
+
+    const docsOnlyCommit = gateAction === "commit" && isNonCodeOnlyCommit(command, cwd);
+    if (docsOnlyCommit) return null;
+
+    const readiness = this.evaluateExitReadiness({ chromeAvailable: opts?.chromeAvailable });
+    if (readiness.ready) return null;
+
+    if (gateAction === "commit") {
+      const testGap = readiness.gaps.find((g) => g.kind === "unverified_tests");
+      if (testGap) {
+        return {
+          gate: "verify",
+          reason: `⚠️ WORKFLOW GATE [VERIFY REQUIRED]: Blocked \`commit\` with unverified code edits. ${testGap.actionHint}`,
+        };
+      }
+      const uiGap = readiness.gaps.find((g) => g.kind === "unverified_ui" && g.blockingForCommit);
+      if (uiGap) {
+        return {
+          gate: "ui",
+          reason: `⚠️ WORKFLOW GATE [UI VERIFY REQUIRED]: Blocked \`commit\` after browser UI edits without visual verification. ${uiGap.actionHint}`,
+        };
+      }
+      return null;
+    }
+
+    // Integration / release actions (merge, push, pr, release) require FULL exit readiness!
+    const testGap = readiness.gaps.find((g) => g.kind === "unverified_tests");
+    if (testGap) {
+      return {
+        gate: "verify",
+        reason: `⚠️ WORKFLOW GATE [VERIFY REQUIRED]: Blocked \`${gateAction}\` with unverified code edits. ${testGap.actionHint}`,
+      };
+    }
+    const uiGap = readiness.gaps.find((g) => g.kind === "unverified_ui");
+    if (uiGap) {
+      return {
+        gate: "ui",
+        reason: `⚠️ WORKFLOW GATE [UI VERIFY REQUIRED]: Blocked \`${gateAction}\` without browser UI verification. ${uiGap.actionHint}`,
+      };
+    }
+    const reviewGap = readiness.gaps.find(
+      (g) => g.kind === "red_team_rerun" || g.kind === "review_required",
+    );
+    if (reviewGap) {
+      return {
+        gate: "review",
+        reason: `⚠️ WORKFLOW GATE [REVIEW REQUIRED]: Blocked \`${gateAction}\` because ${reviewGap.label}. ${reviewGap.actionHint}`,
+      };
+    }
+    const taskGap = readiness.gaps.find((g) => g.kind === "incomplete_tasks");
+    if (taskGap) {
+      return {
+        gate: "incomplete_tasks",
+        reason: `⚠️ WORKFLOW GATE [TASKS INCOMPLETE]: Blocked \`${gateAction}\` with ${taskGap.label}. ${taskGap.actionHint}`,
+      };
+    }
+    return null;
+  }
+
   checkToolCall(
     toolName: string,
     input: Record<string, unknown>,
     cwd: string,
-    opts?: { chromeAvailable?: boolean; currentBranch?: string | null; defaultBranch?: string | null },
-  ): { gate: "triage" | "brainstorm" | "approval" | "branch" | "scope_drift" | "verify" | "ui" | "tamper"; reason: string } | null {
+    opts?: {
+      chromeAvailable?: boolean;
+      currentBranch?: string | null;
+      defaultBranch?: string | null;
+      forbidsCommits?: boolean;
+    },
+  ): {
+    gate:
+      | "triage"
+      | "brainstorm"
+      | "approval"
+      | "branch"
+      | "scope_drift"
+      | "verify"
+      | "ui"
+      | "review"
+      | "incomplete_tasks"
+      | "forbids_commits"
+      | "tamper";
+    reason: string;
+  } | null {
     if (toolName === "read") {
       const rawPath = normalizeToolPath(input.path);
       if (rawPath) {
@@ -1879,39 +2149,17 @@ export class WorkflowGate {
         const branchCheck = this.checkProtectedBranch(cwd, "bash", opts?.currentBranch, opts?.defaultBranch);
         if (branchCheck) return branchCheck;
       }
-      const gateAction = detectGitGateAction(command);
-      const docsOnlyCommit = gateAction === "commit" && isNonCodeOnlyCommit(command, cwd);
-      const verifyNeeded = this.state.triage?.verifyMethod !== "none_docs";
-      if (gateAction && !docsOnlyCommit && verifyNeeded && this.state.codeEdited && !this.state.verified) {
-        return {
-          gate: "verify",
-          reason: `⚠️ WORKFLOW GATE [VERIFY REQUIRED]: Blocked \`${gateAction}\` with unverified code edits. Run your test/verification command via native bash and observe 0 failures first.`,
-        };
-      }
-      // Only block `commit` for UI verify when an actual UI file has been edited (allows backend TDD commits first!).
-      // For push/merge/pr, also enforce if triage declared needsBrowserVerify.
-      const needsUiForAction =
-        gateAction === "commit"
-          ? this.state.uiEdited
-          : this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
-      const chromeAvailable = opts?.chromeAvailable !== false;
-      if (
-        (gateAction === "commit" || gateAction === "merge" || gateAction === "push" || gateAction === "pr") &&
-        !docsOnlyCommit &&
-        this.state.codeEdited &&
-        needsUiForAction &&
-        chromeAvailable &&
-        !this.state.browserVerified
-      ) {
-        return {
-          gate: "ui",
-          reason: `⚠️ WORKFLOW GATE [UI VERIFY REQUIRED]: Blocked \`${gateAction}\` after browser UI edits without Chrome verification. Inspect rendered UI + 0 console errors via chrome_navigate + chrome_snapshot/chrome_execute_js first.`,
-        };
-      }
+      const gitCheck = this.checkGitOrIntegrationCommand(command, cwd, opts);
+      if (gitCheck) return gitCheck;
     }
 
     if (toolName === "ctx_execute" || toolName === "ctx_batch_execute") {
-      const code = String(input.code ?? "");
+      const batchCmds = Array.isArray(input.commands)
+        ? input.commands.map((c: any) =>
+            typeof c === "string" ? c : String(c?.command ?? c?.code ?? ""),
+          )
+        : [];
+      const code = [String(input.code ?? ""), ...batchCmds].filter(Boolean).join("\n");
       const looksWrite =
         isRepoFileWriteBash(code) ||
         /\b(?:writeFileSync|writeFile|write_text|write_bytes)\s*\(/.test(code) ||
@@ -1933,6 +2181,8 @@ export class WorkflowGate {
         const branchCheck = this.checkProtectedBranch(cwd, toolName, opts?.currentBranch, opts?.defaultBranch);
         if (branchCheck) return branchCheck;
       }
+      const gitCheck = this.checkGitOrIntegrationCommand(code, cwd, opts);
+      if (gitCheck) return gitCheck;
     }
 
     if (toolName === "subagent") {
@@ -2817,6 +3067,35 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         };
       }
 
+      // Premature Exit Guard on ask_user: if code was edited and exit readiness gates remain incomplete,
+      // ask Atomic Micro-Critic #8 whether this question is a premature merge/finish/ship handoff prompt
+      // (blocking it BEFORE showing a misleading merge prompt to the user!) vs. a legitimate clarification.
+      if (gate.state.planApproved && gate.state.codeEdited && !gate.state.trivialBypass) {
+        const readiness = gate.evaluateExitReadiness({ chromeAvailable: hasChromeToolsInstalled() });
+        if (!readiness.ready) {
+          const exitVerdict = await judgeExitIntent(ctx, judgeConfig, {
+            mode: "ask_user",
+            question,
+            options: rawOptions,
+            missingGaps: readiness.gaps.map((g) => g.label),
+          });
+          if (exitVerdict.intent === "premature_exit") {
+            const gapList = readiness.gaps.map((g) => `- ${g.label}: ${g.actionHint}`).join("\n");
+            return {
+              isError: true,
+              content: [
+                {
+                  type: "text",
+                  text:
+                    `⚠️ WORKFLOW GATE [PREMATURE FINISH PROMPT BLOCKED]: Do NOT ask the user to merge, push, open a PR, or finish yet — exit readiness gates are still incomplete:\n${gapList}\nResolve the missing gate(s) first, then present branch-finishing options.`,
+                },
+              ],
+              details: { blocked: true, gaps: readiness.gaps, judge: exitVerdict },
+            };
+          }
+        }
+      }
+
       if (!ctx?.hasUI || typeof ctx?.ui?.select !== "function") {
         return {
           content: [
@@ -2912,64 +3191,107 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     },
   });
 
-  // Two-stage Design & Plan approval + post-fix Red-Team re-run handoff menus at turn boundaries
-  pi.on("agent_end", async (_event, ctx) => {
+  // Two-stage Design & Plan approval + unified Exit Readiness Recovery menu at turn boundaries
+  pi.on("agent_end", async (event, ctx) => {
     if (!ctx?.hasUI || typeof ctx?.ui?.select !== "function") return;
     if (gate.state.trivialBypass) return;
 
-    // Stage 3: Unresolved red-team BLOCK after fixes are verified green
-    if (
-      gate.state.planApproved &&
-      gate.state.needsRedTeamRerun &&
-      !gate.state.reviewed &&
-      gate.state.verified &&
-      !gate.state.redTeamRerunPrompted
-    ) {
-      gate.state.redTeamRerunPrompted = true;
-      persistAndSync(ctx);
-      const rerunOpt = "Re-run red-team review on fixes (Recommended)";
-      const acceptOpt = "Accept fixes as-is and finish";
-      const picked = await ctx.ui.select(
-        "Red-team findings were fixed and tests pass — What next?",
-        [rerunOpt, acceptOpt],
-      );
-      if (picked === rerunOpt) {
-        ctx.ui.setEditorText?.(
-          'Re-run subagent({ agent: "red-team" }) against the updated files to verify all prior BLOCK findings are resolved.',
-        );
-        ctx.ui.notify?.("Press Enter to re-run red-team review on your fixes.", "info");
-      } else if (picked === acceptOpt) {
-        gate.state.reviewed = true;
-        gate.state.needsRedTeamRerun = false;
-        gate.advanceForward("review", true);
-        gate.advanceForward("finish", true);
-        gate.syncDerivedPhases();
-        persistAndSync(ctx);
-        ctx.ui.notify?.("Accepted fixes — review marked complete.", "info");
-      }
-      return;
-    }
+    // Unified Stage 3: Check ALL exit readiness gaps (incomplete tasks, unverified tests,
+    // unverified UI, missing/blocked red-team) via Micro-Critic #8 before letting a "Done" turn exit!
+    if (gate.state.planApproved && gate.state.codeEdited) {
+      const readiness = gate.evaluateExitReadiness({ chromeAvailable: hasChromeToolsInstalled() });
+      if (!readiness.ready) {
+        const msgs = Array.isArray((event as any)?.messages) ? (event as any).messages : [];
+        let lastAssistant: any = null;
+        for (let i = msgs.length - 1; i >= 0; i -= 1) {
+          if (msgs[i]?.role === "assistant") {
+            lastAssistant = msgs[i];
+            break;
+          }
+        }
+        const stopReason = String(lastAssistant?.stopReason || "");
+        if (stopReason === "aborted" || stopReason === "error") return;
+        const assistantTail = extractText(lastAssistant?.content).trim();
+        if (!assistantTail) return;
 
-    // Stage 3b: Agent stopped with unverified code edits -> prompt before leaving broken/untested
-    if (
-      gate.state.planApproved &&
-      gate.state.codeEdited &&
-      !gate.state.verified &&
-      gate.state.triage?.verifyMethod !== "none_docs" &&
-      !gate.state.completionPrompted
-    ) {
-      gate.state.completionPrompted = true;
-      persistAndSync(ctx);
-      const runOpt = "Run verification tests now (Recommended)";
-      const leaveOpt = "Leave unverified for now";
-      const picked = await ctx.ui.select(
-        "Code was modified, but verification tests have not passed yet — What next?",
-        [runOpt, leaveOpt],
-      );
-      if (picked === runOpt) {
-        const cmd = gate.state.triage?.testCommand || "the repo test suite";
-        ctx.ui.setEditorText?.(`Run \`${cmd}\` via bash to verify all edits pass with 0 failures.`);
-        ctx.ui.notify?.("Press Enter to run verification tests.", "info");
+        const sig = readiness.gaps.map((g) => g.kind).join(",");
+        if (gate.state.lastExitPromptSignature === sig) return;
+
+        const exitVerdict = await judgeExitIntent(ctx, judgeConfig, {
+          mode: "agent_end",
+          assistantTail: assistantTail.slice(-1000),
+          missingGaps: readiness.gaps.map((g) => g.label),
+        });
+        if (exitVerdict.intent !== "claiming_done") return;
+
+        gate.state.lastExitPromptSignature = sig;
+        gate.state.completionPrompted = true;
+        if (readiness.gaps.some((g) => g.kind === "red_team_rerun")) {
+          gate.state.redTeamRerunPrompted = true;
+        }
+        persistAndSync(ctx);
+
+        const primary = readiness.gaps[0];
+        const fixActionByKind: Record<ReadinessGapKind, { opt: string; editorText: string; notice: string }> = {
+          incomplete_tasks: {
+            opt: `Complete remaining plan tasks (${primary.label}) (Recommended)`,
+            editorText:
+              "Finish the remaining tasks in plan_tracker, verify all tests pass, and mark every task complete.",
+            notice: "Press Enter to finish remaining plan tasks.",
+          },
+          unverified_tests: {
+            opt: "Run verification tests now (Recommended)",
+            editorText: `Run \`${gate.state.triage?.testCommand || "the repo test suite"}\` via bash to verify all edits pass with 0 failures.`,
+            notice: "Press Enter to run verification tests.",
+          },
+          unverified_ui: {
+            opt: "Verify rendered UI in Chrome now (Recommended)",
+            editorText:
+              "Verify the rendered UI in Chrome via chrome_navigate + chrome_snapshot/chrome_execute_js and confirm 0 console errors.",
+            notice: "Press Enter to verify UI in Chrome.",
+          },
+          red_team_rerun: {
+            opt: "Re-run red-team review on fixes (Recommended)",
+            editorText:
+              'Re-run subagent({ agent: "red-team" }) against the updated diff to verify all prior BLOCK findings are resolved.',
+            notice: "Press Enter to re-run red-team review on your fixes.",
+          },
+          review_required: {
+            opt: "Run red-team review now (Recommended)",
+            editorText:
+              'Dispatch subagent({ agent: "red-team", task: "Red-team review the implementation diff and connected callers" }) before finishing.',
+            notice: "Press Enter to run red-team review.",
+          },
+        };
+
+        const fixAction = fixActionByKind[primary.kind];
+        const acceptOpt = "Accept current state and mark complete";
+        const ignoreOpt = "Ignore for now";
+        const summary = readiness.gaps.map((g) => g.label).join(" · ");
+        const picked = await ctx.ui.select(
+          `Exit readiness incomplete (${summary}) — What next?`,
+          [fixAction.opt, acceptOpt, ignoreOpt],
+        );
+        if (picked === fixAction.opt) {
+          ctx.ui.setEditorText?.(fixAction.editorText);
+          ctx.ui.notify?.(fixAction.notice, "info");
+        } else if (picked === acceptOpt) {
+          gate.state.verified = true;
+          gate.state.browserVerified = true;
+          gate.state.reviewed = true;
+          gate.state.needsRedTeamRerun = false;
+          if (gate.state.planTotalTasks > 0) {
+            gate.state.planCompletedIndices = Array.from(
+              { length: gate.state.planTotalTasks },
+              (_, idx) => idx,
+            );
+          }
+          gate.advanceForward("review", true);
+          gate.advanceForward("finish", true);
+          gate.syncDerivedPhases();
+          persistAndSync(ctx);
+          ctx.ui.notify?.("Accepted current state — workflow marked complete.", "info");
+        }
       }
       return;
     }
@@ -3063,6 +3385,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     const check = gate.checkToolCall(event.toolName, toolInput, cwd, {
       chromeAvailable: hasChromeToolsInstalled(),
       defaultBranch: repoProfile.defaultBranch,
+      forbidsCommits: repoProfile.forbidsCommits,
     });
     if (!check) {
       // Snapshot repo files before mutating subagent runs so we detect subagent edits in tool_result
@@ -3102,12 +3425,18 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
                   : "Workflow Gate: Design/plan not yet approved. Allow edits now?"
                 : check.gate === "branch"
                   ? "Workflow Gate: Brainstorm workflow cannot edit code on main/master (or without a git feature branch)."
-                  : check.gate === "ui"
-                    ? "Workflow Gate: Committing UI changes without Chrome verification. Allow?"
-                    : "Workflow Gate: Committing/merging with unverified edits. Allow?";
+                  : check.gate === "forbids_commits"
+                    ? "Workflow Gate: Repo AGENTS.md forbids git commits. Allow this commit?"
+                    : check.gate === "ui"
+                      ? "Workflow Gate: Committing/integrating UI changes without browser verification. Allow?"
+                      : check.gate === "review"
+                        ? "Workflow Gate: Merging/pushing/releasing without a passing red-team review. Allow?"
+                        : check.gate === "incomplete_tasks"
+                          ? "Workflow Gate: Merging/pushing/releasing while plan tasks remain incomplete. Allow?"
+                          : "Workflow Gate: Committing/integrating with unverified edits. Allow?";
       const allowLabel =
-        check.gate === "tamper"
-          ? "Allow this edit once"
+        check.gate === "tamper" || check.gate === "forbids_commits" || check.gate === "incomplete_tasks"
+          ? "Allow this action once"
           : check.gate === "triage" || check.gate === "brainstorm" || check.gate === "scope_drift"
             ? "Allow — bypass gate for this session"
             : check.gate === "approval"
@@ -3122,7 +3451,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           ? "Block — stop so I can review the plan first"
           : check.gate === "branch"
             ? "Block — create feature branch/worktree first"
-            : "Block — follow workflow gate";
+            : check.gate === "review"
+              ? "Block — run red-team review first"
+              : "Block — follow workflow gate";
       const choice = await ctx.ui.select(label, [blockLabel, allowLabel]);
       if (choice === allowLabel) {
         if (check.gate === "triage" || check.gate === "brainstorm" || check.gate === "scope_drift") {
@@ -3138,6 +3469,11 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         } else if (check.gate === "ui") {
           gate.state.browserVerified = true;
           persistAndSync(ctx);
+        } else if (check.gate === "review") {
+          gate.state.reviewed = true;
+          gate.state.needsRedTeamRerun = false;
+          gate.advanceForward("review", true);
+          persistAndSync(ctx);
         }
         return;
       }
@@ -3152,8 +3488,14 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     const text = extractText(event.content as any);
 
     if (toolName === "read") {
-      if (gate.onSkillRead(String(input.path ?? ""))) {
+      const readRes = gate.onSkillRead(String(input.path ?? ""), {
+        chromeAvailable: hasChromeToolsInstalled(),
+      });
+      if (readRes.changed) {
         persistAndSync(ctx);
+      }
+      if (readRes.warning) {
+        return { content: appendWarnings(event.content as any, [readRes.warning]) };
       }
       return;
     }
@@ -3234,7 +3576,10 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         isError,
         exitCode,
         knownCmds,
-        { chromeAvailable: chromeAvail },
+        {
+          chromeAvailable: chromeAvail,
+          extraKnownBrowserCommands: learnedProfile.verifiedBrowserCommands,
+        },
       );
 
       let extraChanged = false;
@@ -3245,7 +3590,10 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           repoSummary: repoProfile.summary,
         });
         if (ambig.passed) {
-          const marked = gate.markVerifiedByJudge(command, { chromeAvailable: chromeAvail });
+          const marked = gate.markVerifiedByJudge(command, {
+            chromeAvailable: chromeAvail,
+            verifiedBrowserUi: isBrowserE2eCommand(command, learnedProfile.verifiedBrowserCommands),
+          });
           extraChanged = marked.changed;
           warnings.push(...marked.warnings);
         }
@@ -3265,14 +3613,29 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             repoSummary: repoProfile.summary,
           });
           if (judge.verified) {
-            const marked = gate.markVerifiedByJudge(command, { chromeAvailable: chromeAvail });
+            const marked = gate.markVerifiedByJudge(command, {
+              chromeAvailable: chromeAvail,
+              verifiedBrowserUi: judge.verifiedBrowserUi === true,
+            });
             extraChanged = marked.changed;
             warnings.push(...marked.warnings);
+            let profileDirty = false;
             if (
               judge.cacheCommandPrefix &&
               !learnedProfile.verifiedTestCommands.includes(judge.cacheCommandPrefix)
             ) {
               learnedProfile.verifiedTestCommands.push(judge.cacheCommandPrefix);
+              profileDirty = true;
+            }
+            if (
+              judge.verifiedBrowserUi &&
+              judge.cacheCommandPrefix &&
+              !learnedProfile.verifiedBrowserCommands.includes(judge.cacheCommandPrefix)
+            ) {
+              learnedProfile.verifiedBrowserCommands.push(judge.cacheCommandPrefix);
+              profileDirty = true;
+            }
+            if (profileDirty) {
               saveLearnedProfile(cwd, learnedProfile);
             }
           }

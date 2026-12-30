@@ -19,6 +19,7 @@ Ignore the orchestrator's Superpowers lifecycle (`APPEND_SYSTEM.md`): no Graphif
 - Read the diff **and** the connected callers, callees, configs, and tests (not the diff in isolation).
 - **Challenge every candidate finding before reporting:** construct a concrete exploit or failing input (`trigger → code path → concrete wrong/unsafe outcome`). Drop speculative "consider" items, style nits, or hypothetical out-of-spec requirements (e.g., migrations for non-existent legacy schemas).
 - Cite exact `file:line` for every finding.
+- **Time-box execution (target under 2–3 minutes):** inspect the diff and connected boundary callers, run fast targeted repro/test commands only, and never run long brute-force/fuzz loops that risk a 600s timeout.
 - **Stay concise (target under 60 lines / 2.5 KB total)** so the orchestrator receives your full report without truncation. Only emit `Verdict: BLOCK` for genuine `CRITICAL` or `HIGH` issues; list `MEDIUM` items briefly without blocking.
 
 ## Report Format

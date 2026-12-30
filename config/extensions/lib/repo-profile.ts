@@ -24,6 +24,7 @@ export interface LearnedRepoProfile {
   repoRoot: string;
   manifestFingerprint: string;
   verifiedTestCommands: string[];
+  verifiedBrowserCommands: string[];
   nonUiPaths: string[];
   uiPaths: string[];
   updatedAt: string;
@@ -87,7 +88,9 @@ export function resolveRepoKey(cwd: string): { repoId: string; worktreeId: strin
       const absCommon = path.isAbsolute(commonDir)
         ? path.resolve(commonDir)
         : path.resolve(resolvedCwd, commonDir);
-      keySource = absCommon;
+      // Strip trailing `/.git` so repoId stays identical before and after `git init`,
+      // while linked worktrees (whose commonDir is `<main-repo>/.git`) still share repoId.
+      keySource = path.basename(absCommon) === ".git" ? path.dirname(absCommon) : absCommon;
     }
   } catch {
     // Non-git directory: fall back to resolvedCwd
@@ -377,6 +380,7 @@ export function loadLearnedProfile(cwd: string, currentFingerprint: string): Lea
     repoRoot,
     manifestFingerprint: currentFingerprint,
     verifiedTestCommands: [],
+    verifiedBrowserCommands: [],
     nonUiPaths: [],
     uiPaths: [],
     updatedAt: new Date().toISOString(),
@@ -395,6 +399,9 @@ export function loadLearnedProfile(cwd: string, currentFingerprint: string): Lea
       manifestFingerprint: currentFingerprint,
       verifiedTestCommands: sameManifest && Array.isArray(raw.verifiedTestCommands)
         ? raw.verifiedTestCommands.filter((x: unknown) => typeof x === "string" && !isNoOpCommand(x))
+        : [],
+      verifiedBrowserCommands: sameManifest && Array.isArray(raw.verifiedBrowserCommands)
+        ? raw.verifiedBrowserCommands.filter((x: unknown) => typeof x === "string" && !isNoOpCommand(x))
         : [],
       nonUiPaths: Array.isArray(raw.nonUiPaths)
         ? raw.nonUiPaths.filter((x: unknown) => typeof x === "string")
