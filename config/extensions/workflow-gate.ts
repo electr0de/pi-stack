@@ -17,6 +17,7 @@ import {
 } from "./lib/repo-profile.ts";
 import {
   getDirectOpenRouterKey,
+  judgeAmbiguousTestOutput,
   judgeCustomTestCommand,
   judgeExecutionStrategy,
   judgeReviewVerdict,
@@ -78,13 +79,28 @@ export interface WorkflowGateState {
 
 const VALID_STATUSES = new Set<PhaseStatus>(["pending", "active", "complete"]);
 
-const CODE_EXTS = new Set([
-  ".c", ".cc", ".cpp", ".cs", ".dart", ".ex", ".exs", ".go", ".java", ".js",
-  ".jsx", ".kt", ".kts", ".lua", ".mjs", ".cjs", ".php", ".py", ".rb", ".rs",
-  ".scala", ".sh", ".swift", ".ts", ".tsx", ".vue", ".svelte", ".zig",
-  ".html", ".css", ".scss", ".sass", ".less", ".pcss", ".styl",
-  ".astro", ".ejs", ".hbs", ".pug", ".jinja", ".jinja2", ".j2", ".njk",
-  ".erb", ".twig", ".gohtml", ".razor", ".liquid",
+// Denylist-first: pure docs, prose, media, and repo metadata that NEVER require code verification.
+// Everything else in a repo (any current or future language, SQL, Terraform, YAML, JSON, TOML, Protobuf, Nix, etc.)
+// is automatically governed as a project artifact!
+const PURE_DOC_OR_ASSET_EXTS = new Set([
+  ".md", ".mdx", ".txt", ".rst", ".adoc", ".org",
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", ".avif",
+  ".pdf", ".woff", ".woff2", ".ttf", ".eot", ".otf",
+  ".mp4", ".webm", ".mov", ".mp3", ".wav", ".ogg",
+]);
+
+const PURE_META_BASENAMES = new Set([
+  "license", "license.md", "license.txt", "notice", "notice.txt",
+  "authors", "authors.md", "contributing", "contributing.md",
+  "code_of_conduct", "code_of_conduct.md",
+  ".gitignore", ".gitattributes", ".editorconfig", ".prettierrc",
+  ".nvmrc", ".node-version", ".python-version", ".tool-versions",
+  ".npmrc", ".dockerignore",
+]);
+
+const LOCKFILE_BASENAMES = new Set([
+  "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+  "cargo.lock", "poetry.lock", "uv.lock", "gemfile.lock", "composer.lock", "go.sum",
 ]);
 
 const MARKUP_UI_EXTS = new Set([
@@ -103,6 +119,7 @@ const CONFIG_BASENAMES = new Set([
   "go.mod",
   "gemfile",
   "composer.json",
+  "cmakelists.txt",
 ]);
 
 const SKILL_TO_PHASE: Record<string, Phase> = {
@@ -347,6 +364,51 @@ export function isTestFile(relPath: string): boolean {
   );
 }
 
+export function isLockfile(relPath: string): boolean {
+  const base = path.basename(relPath.toLowerCase());
+  return LOCKFILE_BASENAMES.has(base);
+}
+
+export function isDesignDocPath(relPath: string): boolean {
+  const norm = relPath.replaceAll("\\", "/").replace(/^\.\//, "");
+  return (
+    /^docs\/plans\/.+-design\.md$/i.test(norm) ||
+    /(?:^|\/)(?:plans|docs\/design|specs|rfcs)\/[^/]*design[^/]*\.md$/i.test(norm)
+  );
+}
+
+export function isPlanDocPath(relPath: string): boolean {
+  const norm = relPath.replaceAll("\\", "/").replace(/^\.\//, "");
+  if (isDesignDocPath(norm)) return false;
+  return (
+    /^docs\/plans\/.+\.md$/i.test(norm) ||
+    /(?:^|\/)(?:plans|specs|rfcs)\/[^/]+\.md$/i.test(norm) ||
+    /^plan\.md$/i.test(norm)
+  );
+}
+
+export function isPureDocOrAsset(relPath: string): boolean {
+  const norm = relPath.replaceAll("\\", "/").replace(/^\.\//, "");
+  const lower = norm.toLowerCase();
+  if (
+    lower.startsWith("docs/") ||
+    lower.startsWith(".pi/") ||
+    lower.startsWith("graphify-out/") ||
+    lower.startsWith("node_modules/")
+  ) {
+    return true;
+  }
+  if (isConfigFile(norm)) return false;
+  const base = path.basename(lower);
+  if (PURE_META_BASENAMES.has(base)) return true;
+  if (/^(?:readme|changelog|license|history|security|contributing|authors|notice)(?:\.[a-z0-9]+)?$/i.test(base)) {
+    return true;
+  }
+  const ext = path.extname(lower);
+  if (ext && PURE_DOC_OR_ASSET_EXTS.has(ext)) return true;
+  return false;
+}
+
 export function isConfigFile(relPath: string): boolean {
   const lower = relPath.toLowerCase();
   if (lower.startsWith(".pi/") || lower.startsWith("docs/") || lower.startsWith("graphify-out/")) {
@@ -354,24 +416,18 @@ export function isConfigFile(relPath: string): boolean {
   }
   const base = path.basename(lower);
   if (CONFIG_BASENAMES.has(base)) return true;
+  if (isLockfile(lower)) return true;
   if (/^dockerfile\./.test(base)) return true;
+  if (/^(?:requirements|constraints)(?:[-_.][a-z0-9_-]+)?\.txt$/.test(base)) return true;
   if (/^(?:tsconfig|vitest\.config|jest\.config|eslint\.config|biome)\..+/.test(base)) return true;
   if (lower.startsWith(".github/workflows/")) return true;
   return false;
 }
 
 export function isCodeFile(relPath: string): boolean {
-  const lower = relPath.toLowerCase();
-  if (
-    lower.startsWith("docs/") ||
-    lower.startsWith(".pi/") ||
-    lower.startsWith("graphify-out/") ||
-    lower.startsWith("node_modules/")
-  ) {
-    return false;
-  }
-  const ext = path.extname(lower);
-  return CODE_EXTS.has(ext);
+  if (!relPath || isPureDocOrAsset(relPath)) return false;
+  if (isConfigFile(relPath)) return false;
+  return true;
 }
 
 export function isUiFile(relPath: string, hasNextOrNuxt = false): boolean {
@@ -620,22 +676,101 @@ export function isTestCommand(command: string, extraKnownCommands: readonly stri
   return false;
 }
 
+export function classifyTestResult(
+  output: string,
+  isError: boolean,
+  exitCode?: number,
+  authoritativeExit = true,
+): "pass" | "fail" | "ambiguous" {
+  if (isError) return "fail";
+  if (typeof exitCode === "number" && exitCode !== 0) return "fail";
+  if (exitCode === 0 && authoritativeExit) return "pass";
+
+  const trimmed = String(output || "").trim();
+  if (!trimmed) return "fail";
+  for (const re of PIPED_FAIL_PATTERNS) {
+    if (re.test(trimmed)) return "fail";
+  }
+  if (PIPED_PASS_PATTERNS.some((re) => re.test(trimmed))) {
+    return "pass";
+  }
+  // Piped or truncated test output with exitCode 0 and zero failure patterns -> ambiguous (ask Micro-Critic!)
+  if (!authoritativeExit && (exitCode === 0 || exitCode === undefined)) {
+    return "ambiguous";
+  }
+  return "fail";
+}
+
 export function isPassingTestResult(
   output: string,
   isError: boolean,
   exitCode?: number,
   authoritativeExit = true,
 ): boolean {
-  if (isError) return false;
-  if (typeof exitCode === "number" && exitCode !== 0) return false;
-  if (exitCode === 0 && authoritativeExit) return true;
+  return classifyTestResult(output, isError, exitCode, authoritativeExit) === "pass";
+}
 
-  const trimmed = String(output || "").trim();
-  if (!trimmed) return false;
-  for (const re of PIPED_FAIL_PATTERNS) {
-    if (re.test(trimmed)) return false;
+export function isNonCodeOnlyCommit(command: string, cwd: string): boolean {
+  const segments = splitCommandSegments(String(command || ""));
+  const files = new Set<string>();
+
+  for (const seg of segments) {
+    const { stage } = firstPipeStage(seg);
+    const unquoted = stripQuotesAndComments(stage);
+    if (!unquoted) continue;
+
+    // Conservative: any commit -a/--all or bulk git add (-A, --all, -u, ., *) may include code
+    if (/^git(?:\s+(?:-C\s+\S+|-[a-zA-Z]+))*\s+commit\b/.test(unquoted)) {
+      if (/(?:^|\s)(?:-[a-zA-Z]*a[a-zA-Z]*|--all)(?:\s|$)/.test(unquoted)) {
+        return false;
+      }
+    }
+
+    const addMatch = stage.match(/^(?:git(?:\s+(?:-C\s+\S+|-[a-zA-Z]+))*\s+add)\s+(.*)$/);
+    if (addMatch) {
+      let rest = addMatch[1] || "";
+      let idx = 0;
+      while (idx < rest.length) {
+        const { token, next } = readShellToken(rest, idx);
+        if (next === idx) break;
+        idx = next;
+        if (!token) continue;
+        if (token === "--") continue;
+        if (token.startsWith("-")) {
+          if (/^-(?:[a-zA-Z]*[Au][a-zA-Z]*|-all|-update)$/.test(token)) return false;
+          continue;
+        }
+        const cleaned = token.replace(/^["']|["']$/g, "");
+        if (cleaned === "." || cleaned === "./" || cleaned === "*" || cleaned.includes("*")) {
+          return false;
+        }
+        const rel = toRepoRelative(cleaned, cwd) || cleaned;
+        files.add(rel);
+      }
+    }
   }
-  return PIPED_PASS_PATTERNS.some((re) => re.test(trimmed));
+
+  // Also include whatever is already staged in git index!
+  try {
+    const staged = execSync("git diff --cached --name-only", {
+      cwd,
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1500,
+    })
+      .toString("utf8")
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const s of staged) files.add(s);
+  } catch {
+    // Non-git or unavailable: rely on explicit paths only
+  }
+
+  if (files.size === 0) return false;
+  for (const f of files) {
+    if (!isPureDocOrAsset(f)) return false;
+  }
+  return true;
 }
 
 export function parseSkillFromText(text: string): string | null {
@@ -1207,7 +1342,7 @@ export class WorkflowGate {
 
     const warnings: string[] = [];
 
-    if (/^docs\/plans\/.+-design\.md$/i.test(rel)) {
+    if (isDesignDocPath(rel)) {
       this.state.artifacts.brainstorm = rel;
       this.state.designPrompted = false;
       this.advanceForward("brainstorm", true);
@@ -1218,7 +1353,7 @@ export class WorkflowGate {
       }
       return { changed: true, warnings };
     }
-    if (/^docs\/plans\/.+\.md$/i.test(rel)) {
+    if (isPlanDocPath(rel)) {
       this.state.artifacts.plan = rel;
       this.state.planPrompted = false;
       this.advanceForward("plan", true);
@@ -1308,6 +1443,30 @@ export class WorkflowGate {
     return { changed: true, warnings, ambiguousUiCandidate };
   }
 
+  syncDerivedPhases(): void {
+    // Reconcile phase strip with evidence flags so verify/review never sit "pending" behind a completed later phase
+    if (!this.hasIncompletePlanTasks() && this.state.verified && this.state.phases.verify === "pending") {
+      if (this.state.phases.execute === "active") {
+        this.state.phases.execute = "complete";
+      }
+      this.state.phases.verify = "complete";
+      if (
+        this.state.currentPhase === null ||
+        PHASES.indexOf(this.state.currentPhase) < PHASES.indexOf("verify")
+      ) {
+        this.state.currentPhase = "verify";
+      }
+    }
+    if (this.state.phases.finish === "complete") {
+      if (this.state.verified && this.state.phases.verify !== "complete") {
+        this.state.phases.verify = "complete";
+      }
+      if (this.state.reviewed && this.state.phases.review !== "complete") {
+        this.state.phases.review = "complete";
+      }
+    }
+  }
+
   onPlanTracker(input: Record<string, unknown>, isError: boolean): boolean {
     if (isError) return false;
     const action = String(input.action ?? "");
@@ -1344,6 +1503,7 @@ export class WorkflowGate {
       ) {
         this.state.phases.execute = "complete";
       }
+      this.syncDerivedPhases();
       return true;
     }
     return false;
@@ -1396,28 +1556,39 @@ export class WorkflowGate {
     exitCode?: number,
     extraKnownCommands: readonly string[] = [],
     opts?: { chromeAvailable?: boolean },
-  ): { changed: boolean; warnings: string[]; needsCustomTestJudge?: boolean } {
+  ): {
+    changed: boolean;
+    warnings: string[];
+    needsCustomTestJudge?: boolean;
+    needsAmbiguousTestJudge?: boolean;
+  } {
     const warnings: string[] = [];
     let changed = false;
+    let needsAmbiguousTestJudge = false;
 
     const recognizedTest = isTestCommand(command, extraKnownCommands);
     const hasFallbackChain = hasUnquotedOrFallback(command);
     if (recognizedTest && !hasFallbackChain) {
       this.state.testRunSeen = true;
       this.state.lastTestCommand = sanitizeCommandSummary(command);
-      const passed = isPassingTestResult(
+      const outcome = classifyTestResult(
         output,
         isError,
         exitCode,
         isExitCodeAuthoritative(command),
       );
-      if (passed) {
+      if (outcome === "pass") {
         this.state.verified = true;
         this.state.lastTestFailed = false;
         if (!this.hasIncompletePlanTasks()) {
           this.advanceForward("verify", true);
         }
+        this.syncDerivedPhases();
         warnings.push(...this.buildPostVerifyNudges(opts?.chromeAvailable !== false));
+      } else if (outcome === "ambiguous") {
+        // Piped/truncated test command exited 0 with zero failure patterns -> do NOT falsely mark tests:FAIL;
+        // let the atomic Micro-Critic inspect the output tail!
+        needsAmbiguousTestJudge = true;
       } else {
         this.state.verified = false;
         this.state.lastTestFailed = true;
@@ -1476,7 +1647,7 @@ export class WorkflowGate {
       !isNoOpCommand(command) &&
       !isRepoFileWriteBash(command);
 
-    return { changed, warnings, needsCustomTestJudge };
+    return { changed, warnings, needsCustomTestJudge, needsAmbiguousTestJudge };
   }
 
   onBrowserToolResult(toolName: string, isError: boolean): boolean {
@@ -1533,6 +1704,7 @@ export class WorkflowGate {
     targetDir: string,
     attemptedTool: string,
     overrideBranch?: string | null,
+    defaultBranch?: string | null,
   ): { gate: "branch"; reason: string } | null {
     if (this.state.trivialBypass || this.state.branchOverride) return null;
     if (this.state.triage?.needsBrainstorm !== true) return null;
@@ -1551,7 +1723,10 @@ export class WorkflowGate {
       branch = getCurrentGitBranch(probe);
     }
 
-    if (branch === "main" || branch === "master") {
+    const protectedSet = new Set(["main", "master"]);
+    if (defaultBranch && defaultBranch.trim()) protectedSet.add(defaultBranch.trim());
+
+    if (branch && protectedSet.has(branch)) {
       return {
         gate: "branch",
         reason:
@@ -1574,7 +1749,7 @@ export class WorkflowGate {
     toolName: string,
     input: Record<string, unknown>,
     cwd: string,
-    opts?: { chromeAvailable?: boolean; currentBranch?: string | null },
+    opts?: { chromeAvailable?: boolean; currentBranch?: string | null; defaultBranch?: string | null },
   ): { gate: "triage" | "brainstorm" | "approval" | "branch" | "scope_drift" | "verify" | "ui" | "tamper"; reason: string } | null {
     if (toolName === "read") {
       const rawPath = normalizeToolPath(input.path);
@@ -1625,7 +1800,7 @@ export class WorkflowGate {
 
       const rel = toRepoRelative(String(input.path ?? ""), cwd);
       if (!rel) return null;
-      if (rel.startsWith("docs/plans/") || (!isCodeFile(rel) && !isConfigFile(rel))) {
+      if (isDesignDocPath(rel) || isPlanDocPath(rel) || isPureDocOrAsset(rel)) {
         return null;
       }
 
@@ -1679,7 +1854,12 @@ export class WorkflowGate {
           ? path.resolve(normalizeToolPath(input.path))
           : path.resolve(cwd, normalizeToolPath(input.path)),
       );
-      const branchCheck = this.checkProtectedBranch(targetDir, toolName, opts?.currentBranch);
+      const branchCheck = this.checkProtectedBranch(
+        targetDir,
+        toolName,
+        opts?.currentBranch,
+        opts?.defaultBranch,
+      );
       if (branchCheck) return branchCheck;
 
       return null;
@@ -1696,12 +1876,13 @@ export class WorkflowGate {
             reason: this.approvalBlockReason("bash"),
           };
         }
-        const branchCheck = this.checkProtectedBranch(cwd, "bash", opts?.currentBranch);
+        const branchCheck = this.checkProtectedBranch(cwd, "bash", opts?.currentBranch, opts?.defaultBranch);
         if (branchCheck) return branchCheck;
       }
       const gateAction = detectGitGateAction(command);
+      const docsOnlyCommit = gateAction === "commit" && isNonCodeOnlyCommit(command, cwd);
       const verifyNeeded = this.state.triage?.verifyMethod !== "none_docs";
-      if (gateAction && verifyNeeded && this.state.codeEdited && !this.state.verified) {
+      if (gateAction && !docsOnlyCommit && verifyNeeded && this.state.codeEdited && !this.state.verified) {
         return {
           gate: "verify",
           reason: `⚠️ WORKFLOW GATE [VERIFY REQUIRED]: Blocked \`${gateAction}\` with unverified code edits. Run your test/verification command via native bash and observe 0 failures first.`,
@@ -1716,6 +1897,7 @@ export class WorkflowGate {
       const chromeAvailable = opts?.chromeAvailable !== false;
       if (
         (gateAction === "commit" || gateAction === "merge" || gateAction === "push" || gateAction === "pr") &&
+        !docsOnlyCommit &&
         this.state.codeEdited &&
         needsUiForAction &&
         chromeAvailable &&
@@ -1748,7 +1930,7 @@ export class WorkflowGate {
               "⚠️ WORKFLOW GATE [DECISION REQUIRED]: Call workflow_decision({ action: \"triage\", ... }) before writing repo files via ctx_execute.",
           };
         }
-        const branchCheck = this.checkProtectedBranch(cwd, toolName, opts?.currentBranch);
+        const branchCheck = this.checkProtectedBranch(cwd, toolName, opts?.currentBranch, opts?.defaultBranch);
         if (branchCheck) return branchCheck;
       }
     }
@@ -1782,7 +1964,12 @@ export class WorkflowGate {
               `⚠️ WORKFLOW GATE [DECISION REQUIRED]: Call workflow_decision({ action: "triage", ... }) before dispatching mutating subagent (${mutating.join(", ")}). (Read-only subagents like \`researcher\` are allowed during Recon.)`,
           };
         }
-        const branchCheck = this.checkProtectedBranch(subCwd, `subagent(${mutating.join(", ")})`, opts?.currentBranch);
+        const branchCheck = this.checkProtectedBranch(
+          subCwd,
+          `subagent(${mutating.join(", ")})`,
+          opts?.currentBranch,
+          opts?.defaultBranch,
+        );
         if (branchCheck) return branchCheck;
       }
     }
@@ -1801,6 +1988,7 @@ export class WorkflowGate {
       this.state.needsRedTeamRerun = false;
       this.state.redTeamRerunPrompted = false;
       this.advanceForward("review", true);
+      this.syncDerivedPhases();
     } else {
       this.state.reviewed = false;
       if (isRedTeam) {
@@ -2573,10 +2761,13 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       } else if (decision.needsBrainstorm) {
         lines.push("- Brainstorm & Approval active: read `brainstorming` (and any UI/domain skill like `impeccable`) from `<available_skills>`, ask clarifying questions one at a time via `ask_user`, write `docs/plans/*-design.md` and `docs/plans/*-plan.md`, and WAIT for plan approval before editing code/tests.");
         const curBranch = getCurrentGitBranch(cwd);
-        if (curBranch === null) {
+        const protectedSet = new Set(["main", "master", ...(repoProfile.defaultBranch ? [repoProfile.defaultBranch] : [])]);
+        if (repoProfile.forbidsCommits) {
+          lines.push("- Repo AGENTS.md forbids git commits — honor that constraint; still isolate feature work on a feature branch/worktree if already in a git repo.");
+        } else if (curBranch === null) {
           lines.push("- Git hygiene (ENFORCED): No git repo yet — before editing code, initialize git and switch to a feature branch (`git init -b main && git add docs/ && git commit -m \"docs: design and plan\" && git checkout -b feat/<topic>`), then commit atomically per task.");
-        } else if (curBranch === "main" || curBranch === "master") {
-          lines.push(`- Git hygiene (ENFORCED): Currently on \`${curBranch}\` — direct code edits on \`${curBranch}\` are BLOCKED. Create a feature branch (\`git checkout -b feat/<topic>\`) or worktree (\`/skill:using-git-worktrees\`) before coding, and make small atomic commits per task.`);
+        } else if (protectedSet.has(curBranch)) {
+          lines.push(`- Git hygiene (ENFORCED): Currently on protected default branch \`${curBranch}\` — direct code edits on \`${curBranch}\` are BLOCKED. Create a feature branch (\`git checkout -b feat/<topic>\`) or worktree (\`/skill:using-git-worktrees\`) before coding, and make small atomic commits per task.`);
         } else {
           lines.push(`- Git hygiene: On branch \`${curBranch}\` — make small atomic commits per task and finish via \`/skill:finishing-a-development-branch\`.`);
         }
@@ -2729,6 +2920,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         gate.state.needsRedTeamRerun = false;
         gate.advanceForward("review", true);
         gate.advanceForward("finish", true);
+        gate.syncDerivedPhases();
         persistAndSync(ctx);
         ctx.ui.notify?.("Accepted fixes — review marked complete.", "info");
       }
@@ -2847,6 +3039,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     const toolInput = (event.input ?? {}) as Record<string, unknown>;
     const check = gate.checkToolCall(event.toolName, toolInput, cwd, {
       chromeAvailable: hasChromeToolsInstalled(),
+      defaultBranch: repoProfile.defaultBranch,
     });
     if (!check) {
       // Snapshot repo files before mutating subagent runs so we detect subagent edits in tool_result
@@ -3012,7 +3205,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             : undefined;
       const knownCmds = gate.getKnownTestCommands(repoProfile, learnedProfile);
       const chromeAvail = hasChromeToolsInstalled();
-      const { changed, warnings, needsCustomTestJudge } = gate.onBashResult(
+      const { changed, warnings, needsCustomTestJudge, needsAmbiguousTestJudge } = gate.onBashResult(
         command,
         text,
         isError,
@@ -3022,7 +3215,18 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       );
 
       let extraChanged = false;
-      if (needsCustomTestJudge && isExitCodeAuthoritative(command)) {
+      if (needsAmbiguousTestJudge) {
+        const ambig = await judgeAmbiguousTestOutput(ctx, judgeConfig, {
+          sanitizedCommand: sanitizeCommandSummary(command),
+          outputTail: text,
+          repoSummary: repoProfile.summary,
+        });
+        if (ambig.passed) {
+          const marked = gate.markVerifiedByJudge(command, { chromeAvailable: chromeAvail });
+          extraChanged = marked.changed;
+          warnings.push(...marked.warnings);
+        }
+      } else if (needsCustomTestJudge && isExitCodeAuthoritative(command)) {
         if (judgeConfig.criticMode === "off" && gate.state.triage?.verifyMethod === "manual_smoke") {
           const marked = gate.markVerifiedByJudge(command, { chromeAvailable: chromeAvail });
           extraChanged = marked.changed;

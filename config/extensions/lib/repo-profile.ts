@@ -10,6 +10,8 @@ export interface RepoProfile {
   manifestFingerprint: string;
   ecosystems: string[];
   discoveredTestCommands: string[];
+  defaultBranch: string | null;
+  forbidsCommits: boolean;
   hasGraphify: boolean;
   hasFrontendMarkers: boolean;
   hasNextOrNuxt: boolean;
@@ -126,6 +128,36 @@ function readBounded(filePath: string, maxBytes = 32768): string | null {
 function addUniq(arr: string[], val: string): void {
   const cleaned = val.trim();
   if (cleaned && !arr.includes(cleaned)) arr.push(cleaned);
+}
+
+function detectDefaultBranch(root: string): string | null {
+  try {
+    const sym = execSync("git symbolic-ref --short refs/remotes/origin/HEAD", {
+      cwd: root,
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1500,
+    })
+      .toString("utf8")
+      .trim();
+    if (sym) {
+      return sym.replace(/^origin\//, "").trim() || null;
+    }
+  } catch {
+    // No remote origin/HEAD configured
+  }
+  try {
+    const cfg = execSync("git config --get init.defaultBranch", {
+      cwd: root,
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 1500,
+    })
+      .toString("utf8")
+      .trim();
+    if (cfg) return cfg;
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 export function discoverRepoProfile(cwd: string): RepoProfile {
@@ -290,10 +322,14 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
   }
 
   const hasGraphify = fs.existsSync(path.join(root, "graphify-out", "GRAPH_REPORT.md"));
+  const defaultBranch = detectDefaultBranch(root);
   const agentsRaw = readBounded(path.join(root, "AGENTS.md"), 4096);
   const agentsNotesSummary = agentsRaw
     ? agentsRaw.split(/\r?\n/).slice(0, 40).join("\n").slice(0, 1400)
     : "";
+  const forbidsCommits = /\b(?:never|do\s+not|don'?t)\s+(?:run\s+)?(?:git\s+)?commits?\b/i.test(
+    agentsNotesSummary,
+  );
 
   // Compact directory listing (top-level only) for Decision Judge context
   let topEntries: string[] = [];
@@ -310,6 +346,8 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
     `ecosystems: ${ecosystems.length > 0 ? ecosystems.join(", ") : "unknown"}`,
     `top_entries: ${topEntries.join(", ") || "(empty)"}`,
     `discovered_tests: ${discoveredTestCommands.slice(0, 10).join(" | ") || "(none detected)"}`,
+    `default_branch: ${defaultBranch || "main/master"}`,
+    `forbids_commits: ${forbidsCommits}`,
     `frontend_markers: ${hasFrontendMarkers}${hasNextOrNuxt ? " (next/nuxt)" : ""}`,
     `graphify: ${hasGraphify}`,
   ];
@@ -320,6 +358,8 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
     manifestFingerprint: hash.digest("hex").slice(0, 16),
     ecosystems,
     discoveredTestCommands,
+    defaultBranch,
+    forbidsCommits,
     hasGraphify,
     hasFrontendMarkers,
     hasNextOrNuxt,
