@@ -2561,9 +2561,8 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       learnedProfile = loadLearnedProfile(cwd, repoProfile.manifestFingerprint);
       judgeConfig = loadJudgeConfig();
       const hasPriorEntries =
-        ev === "session_switch" ||
-        (typeof (ctx as any)?.sessionManager?.getEntries === "function" &&
-          ((ctx as any).sessionManager.getEntries() || []).length > 0);
+        typeof (ctx as any)?.sessionManager?.getEntries === "function" &&
+        ((ctx as any).sessionManager.getEntries() || []).length > 0;
       if (hasPriorEntries) {
         gate = new WorkflowGate(loadState(cwd));
         if (gate.state.triage?.needsBrowserVerify && hasChromeToolsInstalled()) {
@@ -2841,9 +2840,33 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       }
 
       let answer = String(picked);
-      if (picked === CUSTOM_LABEL && typeof ctx?.ui?.input === "function") {
-        const typed = await ctx.ui.input(question, "");
-        answer = String(typed ?? "").trim() || "(no custom answer entered)";
+      if (picked === CUSTOM_LABEL) {
+        if (typeof ctx?.ui?.input === "function") {
+          const typed = await ctx.ui.input(question, "Type your custom answer...");
+          const trimmed = String(typed ?? "").trim();
+          if (!trimmed) {
+            return {
+              content: [
+                {
+                  type: "text",
+                  text: "User chose 'Other' but cancelled or left the input empty. Do NOT assume defaults or proceed — ask the user in plain text what they want and wait for their reply.",
+                },
+              ],
+              details: { question, cancelled: true },
+            };
+          }
+          answer = trimmed;
+        } else {
+          return {
+            content: [
+              {
+                type: "text",
+                text: "User chose 'Other' (custom answer). Ask them in plain text for their custom answer and wait for their reply before proceeding.",
+              },
+            ],
+            details: { question, customRequested: true },
+          };
+        }
       }
 
       // If awaiting approval, let Micro-Critic #2 classify whether this ask_user answer approved the plan/design or requested revisions!
