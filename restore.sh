@@ -223,6 +223,7 @@ fi
 restore_item "pi/SYSTEM.md" "$PI_AGENT_DIR/SYSTEM.md"
 restore_item "pi/APPEND_SYSTEM.md" "$PI_AGENT_DIR/APPEND_SYSTEM.md"
 restore_item "pi/AGENTS.md" "$PI_AGENT_DIR/AGENTS.md"
+restore_item "pi/pi-stack" "$PI_AGENT_DIR/pi-stack"
 restore_item "pi/agents" "$PI_AGENT_DIR/agents"
 restore_item "pi/extensions" "$PI_AGENT_DIR/extensions"
 restore_item "pi/skills" "$PI_AGENT_DIR/skills"
