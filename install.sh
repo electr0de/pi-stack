@@ -649,7 +649,7 @@ if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
       ' "$PI_AGENT_DIR/auth.json" "$PI_AGENT_DIR/workflow-gate.json" 2>/dev/null || echo 0)"
     fi
     echo ""
-    echo "Decision Model Critic (checks shortcuts, custom test scripts, and ambiguous UI files):"
+    echo "Decision Model Critic (fast 128-token checks for triage shortcuts, approvals, tests, UI, and exit gates):"
     if [ "$HAS_OPENROUTER_AUTH" = "1" ]; then
       echo "  [1] OpenRouter free tier (Default) — OpenRouter auth detected (\$0, falls back to active model)"
     else

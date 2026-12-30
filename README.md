@@ -1,6 +1,6 @@
 # pi-stack
 
-A local-first configuration bundle for the [Pi coding agent](https://pi.dev). It installs stock upstream packages (no forks) and leaves your existing model, provider, auth, and sessions untouched.
+A local-first configuration bundle for the [Pi coding agent](https://pi.dev), **built for fast models** (like Flash / fast coding models where lightweight workflow gates and a small decision critic keep output reliable without frontier-model cost or latency). It installs stock upstream packages (no forks) and leaves your existing model, provider, auth, and sessions untouched.
 
 ## Prerequisites
 
@@ -38,15 +38,17 @@ For hosting `degoog` on a separate server or NAS (e.g., Unraid), see [degoog/REA
 
 ## How It Works Day-to-Day
 
-- **Small fixes vs. larger tasks:** Quick 1-file fixes go straight to code and tests. Features, refactors, and UI work pause on Turn 1 to present 2–3 approaches and wait for your OK before editing files. If you want it to skip straight to coding, click **Allow** in the prompt or run `/workflow-bypass`.
-- **Browser tools:** Chrome tools stay off on backend and CLI sessions. On UI tasks, Pi turns them on once at the start and leaves them on for that session so prompt caching stays intact. They reset to off on the next session.
+- **Small tweaks vs. larger tasks:** Quick 1-file fixes and localized 1-file CSS/palette tweaks go straight to coding and verification (touching a 2nd source file triggers scope-drift re-triage). Features, refactors, and full UI redesigns pause on Turn 1, ask clarifying questions one at a time via `ask_user`, save design/plan docs, and wait for your approval (picking **Direct** or **Subagent-Driven** execution). Click **Allow** in any gate prompt or run `/workflow-bypass` to skip.
+- **Git & exit readiness gates:** Brainstormed work cannot edit directly on your default branch (`main`/`master`) or outside a git branch. Merging, pushing, opening PRs/MRs, tagging, and publishing are blocked until tests pass, browser UI checks pass (Chrome DevTools or headless Playwright/Cypress/smoke scripts), plan tasks are complete, and `red-team` passes (including re-runs after a `BLOCK`).
+- **Multi-task sessions, interrupts & redirections:** Sending a new request after a task finishes starts a fresh task cycle in the same session without losing cached browser tools. Pressing Escape or redirecting mid-task lets the critic separate a course correction (steer) from abandoning the task for a new one (pivot).
+- **Browser tools:** Chrome tools stay off on backend and CLI sessions, turn on once at Turn 1 for UI tasks so prompt caching stays intact, and auto-skip on headless servers without a display.
 - **Graphify is opt-in per repo:** Nothing runs globally. Inside a project, run `/graphify .` (or `graphify update .`) to build the code graph; Pi's footer will show `graphify active`. Add `graphify-out/` to your `.gitignore`.
 - **No `.pi/` clutter in repos:** Workflow state and learned repo profiles are stored outside your repos in `~/.pi/agent/workflow-gate/`.
 - **Reviews and deep research:** Non-trivial tasks finish with a read-only `red-team` subagent pass. Asking Pi for deep research produces both `REPORT.md` (for humans, with citations) and `AGENT_REFERENCE.md` (compact reference for coding agents).
 
 ## Decision Model Configuration
 
-Before editing code, Pi calls `workflow_decision` to declare the task type, test command, and whether brainstorm, browser verification, or a red-team review is needed. A lightweight decision model checks shortcuts, unrecognized custom test scripts, and ambiguous UI files (like email templates vs. browser pages).
+Before editing code, Pi calls `workflow_decision` to declare the task type, test command, and whether brainstorm, browser verification, or a red-team review is needed. Because fast models sometimes take shortcuts or lose track of lifecycle state, a tiny 128-token decision critic steps in only on fuzzy judgments: risky triage shortcuts, approval replies, direct vs. subagent execution choice, custom/piped test outputs and headless browser smoke checks, ambiguous UI files, ambiguous review verdicts, premature finish/merge prompts, and mid-task interrupts or pivots.
 
 During `./install.sh`, the setup wizard asks which decision model to use (you can pass your own `<provider>/<model-id>`, pick `auto-free` or `active`, or turn it `off`). Settings are saved to `~/.pi/agent/workflow-gate.json`:
 
@@ -59,9 +61,9 @@ During `./install.sh`, the setup wizard asks which decision model to use (you ca
 ```
 
 - **`criticMode`:**
-  - `"shortcuts-only"` *(default)* — only runs when the agent tries to skip brainstorm/UI/red-team, runs a custom test script, or edits an ambiguous UI file.
-  - `"always"` — checks every triage decision.
-  - `"off"` — disables LLM judging completely (keeps manifest discovery, scope-drift checks, and interactive prompts).
+  - `"shortcuts-only"` *(default)* — only runs on fuzzy boundaries (triage shortcuts, approvals, execution strategy, custom/piped tests, ambiguous UI files/reviews, premature exits, and mid-task interrupts/pivots).
+  - `"always"` — also judges every conservative triage decision.
+  - `"off"` — disables LLM judging completely (keeps manifest discovery, deterministic exit/branch/scope-drift gates, and interactive prompts).
 - **`criticModel`:**
   - `"auto-free"` *(default)* — uses OpenRouter's free tier (`openrouter/free` → `google/gemma-4-26b-a4b-it:free` → `scaledown/toolcall-fast:free`, $0) via Pi's OpenRouter auth, `OPENROUTER_API_KEY`, or a standalone key entered during `./install.sh` (saved with `0600` permissions in `~/.pi/agent/workflow-gate.json`). Falls back to your active session model if no OpenRouter key is configured.
   - `"active"` — always uses your current session model.
@@ -120,6 +122,9 @@ You can also change this live inside Pi without editing JSON:
 ## Updating
 
 ```bash
+# Update pi-stack configs & extensions:
+git pull origin main && ./install.sh --skip-packages --skip-skills --skip-graphify --skip-web-config
+# Update upstream tools:
 pi update --all
 npx skills update -g
 uv tool upgrade graphifyy
