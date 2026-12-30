@@ -404,14 +404,12 @@ fi
 # ---------------------------------------------------------------------------
 section_header "3. Stack Files, Extensions, Subagents & Skills"
 
-for f in AGENTS.md APPEND_SYSTEM.md; do
-  if [ -s "$PI_AGENT_DIR/$f" ]; then
-    SZ="$(wc -c < "$PI_AGENT_DIR/$f" | tr -d ' ')"
-    record_check "files" "PASS" "$f" "present (${SZ} bytes)"
-  else
-    record_check "files" "FAIL" "$f" "missing or empty at $PI_AGENT_DIR/$f" "Re-run ./install.sh"
-  fi
-done
+if [ -s "$PI_AGENT_DIR/pi-stack/SYSTEM_CONTRACT.md" ]; then
+  SZ="$(wc -c < "$PI_AGENT_DIR/pi-stack/SYSTEM_CONTRACT.md" | tr -d ' ')"
+  record_check "files" "PASS" "pi-stack/SYSTEM_CONTRACT.md" "present (${SZ} bytes; injected via before_agent_start)"
+else
+  record_check "files" "FAIL" "pi-stack/SYSTEM_CONTRACT.md" "missing or empty at $PI_AGENT_DIR/pi-stack/SYSTEM_CONTRACT.md" "Re-run ./install.sh --upgrade"
+fi
 
 EXT_MISSING=()
 for f in workflow-gate.ts lazy-browser-tools.ts lib/repo-profile.ts lib/decision-judge.ts; do

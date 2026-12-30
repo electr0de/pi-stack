@@ -121,8 +121,10 @@ You can also change this live inside Pi without editing JSON:
 
 ## Updating
 
+`pi-stack` injects its operating contract at runtime from `~/.pi/agent/pi-stack/SYSTEM_CONTRACT.md` (via `workflow-gate.ts`'s `before_agent_start` hook) — leaving `~/.pi/agent/AGENTS.md` and `~/.pi/agent/APPEND_SYSTEM.md` 100% yours. Fresh `./install.sh` backs up and clears conflicting global prompts for a clean environment; `./install.sh --upgrade` updates `pi-stack` in place while preserving your `AGENTS.md`, `APPEND_SYSTEM.md`, ponytail config, pinned subagent `model:` lines, custom subagents, `workflow-gate.json`, and `web-search.json` customizations.
+
 ```bash
-# Update pi-stack configs, extensions, and local degoog transports/engines:
+# Update pi-stack contract, extensions, subagents, and local degoog transports/engines:
 git pull origin main && ./install.sh --upgrade
 # Update upstream tools:
 pi update --all

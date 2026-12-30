@@ -510,6 +510,7 @@ function isProtectedWorkflowGatePath(rawPath: string, cwd: string, allowExternal
     protectedPaths.push(
       path.join(agentDir, "workflow-gate.json"),
       path.join(agentDir, "workflow-gate"),
+      path.join(agentDir, "pi-stack"),
       path.join(agentDir, "extensions", "workflow-gate.ts"),
       path.join(agentDir, "extensions", "lib"),
     );
@@ -525,23 +526,70 @@ function isBashTamperingWorkflowGate(command: string): boolean {
   const agentDirPrefix = `(?:~\\/\\.pi\\/agent|${escapedAgentDir}|\\$HOME\\/\\.pi\\/agent|\\$\\{HOME\\}\\/\\.pi\\/agent)`;
   // Direct reference to workflow-gate.json anywhere
   if (/\bworkflow-gate\.json\b/i.test(raw)) return true;
-  // Direct path into agentDir's workflow-gate state/config/extensions (excluding external /plans/*.md)
+  // Direct path into agentDir's workflow-gate state/config/extensions/pi-stack contract (excluding external /plans/*.md)
   const sensitivePathRe = new RegExp(
-    `${agentDirPrefix}\\/(?:workflow-gate(?:\\.json)?(?=$|[\\s;|&'"\\)])|workflow-gate\\/(?!.*\\/plans\\/[^\\s;|&]+\\.md\\b)|extensions\\/(?:workflow-gate\\.ts|lib\\b))`,
+    `${agentDirPrefix}\\/(?:workflow-gate(?:\\.json)?(?=$|[\\s;|&'"\\)])|workflow-gate\\/(?!.*\\/plans\\/[^\\s;|&]+\\.md\\b)|pi-stack(?=$|[\\s;|&'"\\)\\/])|extensions\\/(?:workflow-gate\\.ts|lib\\b))`,
     "i",
   );
   if (sensitivePathRe.test(raw)) return true;
-  // Chained cd into agentDir followed by touching workflow-gate or extensions/workflow-gate.ts
+  // Chained cd into agentDir followed by touching workflow-gate, pi-stack, or extensions/workflow-gate.ts
   const cdAgentRe = new RegExp(`\\bcd\\s+['"]?${agentDirPrefix}\\b`, "i");
   if (
     cdAgentRe.test(raw) &&
-    /(?:workflow-gate(?!\/[^\s;|&]*\/plans\/[^\s;|&]+\.md\b)|extensions\/(?:workflow-gate\.ts|lib\b))/i.test(
+    /(?:workflow-gate(?!\/[^\s;|&]*\/plans\/[^\s;|&]+\.md\b)|pi-stack\b|extensions\/(?:workflow-gate\.ts|lib\b))/i.test(
       raw,
     )
   ) {
     return true;
   }
   return false;
+}
+
+const PI_STACK_CONTRACT_SECTION = "pi_stack";
+const PI_STACK_CONTRACT_MARKER = "# Operating Contract: Decision-Driven Pi Stack";
+let cachedSystemContract: { path: string; mtimeMs: number; content: string } | null = null;
+
+export function loadPiStackSystemContract(): string {
+  const contractPath = path.join(getAgentDir(), "pi-stack", "SYSTEM_CONTRACT.md");
+  try {
+    const stat = fs.statSync(contractPath);
+    if (
+      cachedSystemContract &&
+      cachedSystemContract.path === contractPath &&
+      cachedSystemContract.mtimeMs === stat.mtimeMs
+    ) {
+      return cachedSystemContract.content;
+    }
+    const content = fs.readFileSync(contractPath, "utf8").trim();
+    cachedSystemContract = { path: contractPath, mtimeMs: stat.mtimeMs, content };
+    return content;
+  } catch {
+    return "";
+  }
+}
+
+export function injectPiStackSystemContract(event: any, contractText: string): Record<string, unknown> {
+  const payload = String(contractText || "").trim();
+  if (!payload) return {};
+  const existingPrompt = typeof event?.systemPrompt === "string" ? event.systemPrompt : "";
+  // Avoid double-injection if an older legacy APPEND_SYSTEM.md already injected the exact same contract
+  if (existingPrompt.includes(PI_STACK_CONTRACT_MARKER)) {
+    return {};
+  }
+  const options = event?.systemPromptOptions;
+  const sections =
+    options && typeof options === "object" && !Array.isArray(options) ? options.sections : undefined;
+  if (
+    sections &&
+    typeof sections === "object" &&
+    !Array.isArray(sections) &&
+    options.forceSystemPrompt === undefined
+  ) {
+    sections[PI_STACK_CONTRACT_SECTION] = payload;
+    return {};
+  }
+  const nextPrompt = existingPrompt === "" ? payload : `${existingPrompt}\n\n${payload}`;
+  return { systemPrompt: nextPrompt };
 }
 
 export function toRepoRelative(rawPath: string, cwd: string): string | null {
@@ -3689,6 +3737,14 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     }
     return { resolved: false };
   };
+
+  // Inject pi-stack's static operating contract via Pi's native before_agent_start hook so
+  // ~/.pi/agent/AGENTS.md and ~/.pi/agent/APPEND_SYSTEM.md stay 100% user-owned (and subagents
+  // never receive the orchestrator contract because this extension exits early on subagents).
+  pi.on("before_agent_start", async (event: any) => {
+    const contract = loadPiStackSystemContract();
+    return injectPiStackSystemContract(event, contract);
+  });
 
   for (const ev of ["session_start", "session_switch"] as const) {
     pi.on(ev, async (_event, ctx) => {

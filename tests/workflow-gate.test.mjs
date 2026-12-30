@@ -21,8 +21,10 @@ import workflowGateExtension, {
   classifyBrowserPageUsability,
   createInitialState,
   hasSessionConversationMessages,
+  injectPiStackSystemContract,
   isExternalPlanPath,
   isPureStylingOrMarkup,
+  loadPiStackSystemContract,
   saveState,
 } from "../config/extensions/workflow-gate.ts";
 
@@ -1155,6 +1157,72 @@ describe("Red-Team Regression Suite (Findings #1–#11)", () => {
       gate.checkToolCall("ctx_execute", { code: "cat ~/.pi/agent/workflow-gate.json" }, repo)?.gate,
       "tamper",
     );
+    assert.equal(
+      gate.checkToolCall("write", { path: path.join(fakeAgentDir, "pi-stack", "SYSTEM_CONTRACT.md") }, repo)?.gate,
+      "tamper",
+    );
+    assert.equal(
+      gate.checkToolCall("bash", { command: "rm -rf ~/.pi/agent/pi-stack" }, repo)?.gate,
+      "tamper",
+    );
+  });
+
+  test("pi-stack/SYSTEM_CONTRACT.md injects via before_agent_start without touching AGENTS.md or subagents", async () => {
+    const repo = mkRepo("rt-system-contract-hook");
+    const contractFile = writeRel(
+      fakeAgentDir,
+      "pi-stack/SYSTEM_CONTRACT.md",
+      "# Operating Contract: Decision-Driven Pi Stack\n\nRule 1: Always triage.\n",
+    );
+    assert.ok(fs.existsSync(contractFile));
+
+    const loaded = loadPiStackSystemContract();
+    assert.match(loaded, /Operating Contract: Decision-Driven Pi Stack/);
+
+    // 1. Named sections API (preferred Pi 1.12+ path)
+    const sections = {};
+    const r1 = injectPiStackSystemContract(
+      { systemPrompt: "Base prompt", systemPromptOptions: { sections } },
+      loaded,
+    );
+    assert.deepEqual(r1, {});
+    assert.equal(sections.pi_stack, loaded);
+
+    // 2. Fallback systemPrompt append path
+    const r2 = injectPiStackSystemContract({ systemPrompt: "Base prompt" }, loaded);
+    assert.match(String(r2.systemPrompt || ""), /^Base prompt\n\n# Operating Contract:/);
+
+    // 3. Double-injection guard if legacy APPEND_SYSTEM.md already included the contract
+    const r3 = injectPiStackSystemContract({ systemPrompt: `Base\n\n${loaded}` }, loaded);
+    assert.deepEqual(r3, {});
+
+    // 4. End-to-end before_agent_start hook fires on main agent
+    const mock = createMockPi();
+    const ctx = createMockCtx(repo, { sessionId: "sess-contract-1" });
+    const hookSections = {};
+    await mock.emit(
+      "before_agent_start",
+      { systemPrompt: "Base", systemPromptOptions: { sections: hookSections } },
+      ctx,
+    );
+    assert.equal(hookSections.pi_stack, loaded);
+
+    // 5. Subagent child process (PI_TDD_GUARD_VIOLATIONS_FILE set) skips hook completely!
+    const prevTdd = process.env.PI_TDD_GUARD_VIOLATIONS_FILE;
+    process.env.PI_TDD_GUARD_VIOLATIONS_FILE = "/tmp/fake-tdd.txt";
+    try {
+      const subMock = createMockPi();
+      const subSections = {};
+      await subMock.emit(
+        "before_agent_start",
+        { systemPrompt: "Subagent role", systemPromptOptions: { sections: subSections } },
+        ctx,
+      );
+      assert.equal(subSections.pi_stack, undefined);
+    } finally {
+      if (prevTdd === undefined) delete process.env.PI_TDD_GUARD_VIOLATIONS_FILE;
+      else process.env.PI_TDD_GUARD_VIOLATIONS_FILE = prevTdd;
+    }
   });
 
   test("Finding #2: scoped commit hygiene in AGENTS.md does not false-positive forbidsCommits, and LLM false overrides", async () => {

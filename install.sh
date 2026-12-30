@@ -59,6 +59,7 @@ SKIP_SKILLS=0
 SKIP_GRAPHIFY=0
 SKIP_WEB_CONFIG=0
 DEGOOG_MODE=""         # local | url | public
+DEGOOG_MODE_EXPLICIT=0
 DEGOOG_URL_ARG=""
 CRITIC_MODE_ARG=""     # shortcuts-only | always | off
 CRITIC_MODEL_ARG=""    # auto-free | active | provider/model-id
@@ -78,9 +79,11 @@ Options:
   -y, --yes               Non-interactive mode (uses Local-First defaults; fails loudly
                           if Docker/Podman + Compose is missing unless --degoog-url or
                           --public-degoog is passed)
-  --upgrade               Upgrade pi-stack configs, extensions, and subagents in place
-                          (preserves critic settings; also fixes/bootstraps running local
-                          degoog and migrates legacy FlareSolverr to Byparr if present)
+  --upgrade               Upgrade pi-stack contract, extensions, and subagents in place
+                          (preserves your AGENTS.md, APPEND_SYSTEM.md, ponytail config,
+                          pinned subagent models, critic & web-search customizations;
+                          also fixes/bootstraps running local degoog and migrates legacy
+                          FlareSolverr to Byparr if present)
   --dry-run               Detect tools, check prior state, and show what would happen
   --auto-degoog           Use local self-hosted degoog on http://127.0.0.1:4444 (default)
   --degoog-url <url>      Point pi-web-access at an existing self-hosted degoog URL
@@ -110,10 +113,12 @@ while [ $# -gt 0 ]; do
     --dry-run) DRY_RUN=1 ;;
     --auto-degoog)
       DEGOOG_MODE="local"
+      DEGOOG_MODE_EXPLICIT=1
       ;;
     --degoog-url)
       shift
       DEGOOG_MODE="url"
+      DEGOOG_MODE_EXPLICIT=1
       DEGOOG_URL_ARG="${1:-}"
       if [ -z "$DEGOOG_URL_ARG" ]; then
         echo "[ERR] --degoog-url requires a URL argument." >&2
@@ -122,6 +127,7 @@ while [ $# -gt 0 ]; do
       ;;
     --public-degoog)
       DEGOOG_MODE="public"
+      DEGOOG_MODE_EXPLICIT=1
       ;;
     --critic-mode)
       shift
@@ -443,7 +449,7 @@ if [ -f "$STATE_FILE" ]; then
   if [ "$PRIOR_STATUS" != "installed" ]; then
     PRIOR_REASON="Previous install did not finish cleanly (status: $PRIOR_STATUS)"
   fi
-elif [ -f "$LATEST_PTR" ] || [ -f "$PI_AGENT_DIR/APPEND_SYSTEM.md" ] || [ -d "$PI_AGENT_DIR/degoog" ]; then
+elif [ -f "$LATEST_PTR" ] || [ -f "$PI_AGENT_DIR/pi-stack/SYSTEM_CONTRACT.md" ] || [ -f "$PI_AGENT_DIR/APPEND_SYSTEM.md" ] || [ -d "$PI_AGENT_DIR/degoog" ]; then
   # Legacy run before .pi-stack-state.json existed
   if [ -d "$PI_AGENT_DIR/degoog" ]; then
     if ! probe_degoog "http://127.0.0.1:4444" 2>/dev/null; then
@@ -876,6 +882,7 @@ printf '%s\n' "$WEB_SEARCH_CFG" > "$RUN_BACKUP_DIR/web-search-cfg-path.txt"
 backup_item "$PI_AGENT_DIR/SYSTEM.md" "pi/SYSTEM.md"
 backup_item "$PI_AGENT_DIR/APPEND_SYSTEM.md" "pi/APPEND_SYSTEM.md"
 backup_item "$PI_AGENT_DIR/AGENTS.md" "pi/AGENTS.md"
+backup_item "$PI_AGENT_DIR/pi-stack" "pi/pi-stack"
 backup_item "$PI_AGENT_DIR/agents" "pi/agents"
 backup_item "$PI_AGENT_DIR/extensions" "pi/extensions"
 backup_item "$PI_AGENT_DIR/skills" "pi/skills"
@@ -954,6 +961,7 @@ if [ "$PRIOR_STATUS" = "failed" ] || [ "$PRIOR_STATUS" = "in_progress" ] || [ "$
     "$WEB_SEARCH_CFG" \
     "$PI_AGENT_DIR/APPEND_SYSTEM.md" \
     "$PI_AGENT_DIR/AGENTS.md" \
+    "$PI_AGENT_DIR/pi-stack" \
     "$PI_AGENT_DIR/extensions/lazy-browser-tools.ts" \
     "$PI_AGENT_DIR/extensions/workflow-gate.ts" \
     "$PI_AGENT_DIR/extensions/lib" \
@@ -1398,7 +1406,9 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
   node -e '
     const fs = require("fs");
     const net = require("net");
-    const [cfgPath, degoogUrl, fastEnginesRaw] = process.argv.slice(1);
+    const [cfgPath, degoogUrl, fastEnginesRaw, upgradeModeRaw, degoogExplicitRaw] = process.argv.slice(1);
+    const upgradeMode = upgradeModeRaw === "1";
+    const degoogExplicit = degoogExplicitRaw === "1";
 
     let cfg = {};
     try { cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8")); } catch {}
@@ -1423,9 +1433,14 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
       };
     };
 
-    if (degoogUrl) {
-      cfg.degoogBaseUrl = degoogUrl;
-      const u = new URL(degoogUrl);
+    const effectiveUrl =
+      upgradeMode && !degoogExplicit && typeof cfg.degoogBaseUrl === "string" && cfg.degoogBaseUrl.trim()
+        ? cfg.degoogBaseUrl.trim()
+        : degoogUrl;
+
+    if (effectiveUrl) {
+      cfg.degoogBaseUrl = effectiveUrl;
+      const u = new URL(effectiveUrl);
       const host = u.hostname.replace(/^\[|\]$/g, "");
       const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
       if (u.protocol === "http:") cfg.allowHttpBaseUrls = true;
@@ -1445,7 +1460,8 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
       delete cfg.degoogBaseUrl;
     }
 
-    if (fastEnginesRaw) {
+    const hasCustomEngines = Array.isArray(cfg.degoogEngines) && cfg.degoogEngines.length > 0;
+    if (fastEnginesRaw && (!upgradeMode || !hasCustomEngines)) {
       try {
         const parsed = JSON.parse(fastEnginesRaw);
         if (Array.isArray(parsed) && parsed.length > 0) cfg.degoogEngines = parsed;
@@ -1453,7 +1469,7 @@ if [ "$SKIP_WEB_CONFIG" -eq 0 ]; then
     }
 
     fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
-  ' "$WEB_SEARCH_CFG" "$RESOLVED_DEGOOG_URL" "$FAST_ENGINES_JSON"
+  ' "$WEB_SEARCH_CFG" "$RESOLVED_DEGOOG_URL" "$FAST_ENGINES_JSON" "$UPGRADE_MODE" "$DEGOOG_MODE_EXPLICIT"
   ok "Configured degoog in $WEB_SEARCH_CFG"
 fi
 
@@ -1468,16 +1484,74 @@ printf '%s\n' "$STARTED_DEGOOG" > "$RUN_BACKUP_DIR/started-degoog.txt"
 printf '%s\n' "${PODMAN_COMPOSE_INSTALLER:-$PODMAN_COMPOSE_PREV}" > "$RUN_BACKUP_DIR/added-podman-compose.txt"
 
 # ---------------------------------------------------------------------------
-# 8. Install Sanitized Configs, Extensions, Bridge Skill, and Subagents
+# 8. Install pi-stack Contract, Extensions, Bridge Skill, and Subagents
+#    - Fresh install: resets global prompt files (backed up) & writes clean defaults
+#    - --upgrade: updates pi-stack engine while preserving user AGENTS.md,
+#      APPEND_SYSTEM.md, ponytail config, pinned subagent models, and critic config
 # ---------------------------------------------------------------------------
 CURRENT_STEP="install-configs"
-info "Installing APPEND_SYSTEM.md, AGENTS.md, extensions, skills, and subagents..."
+info "Installing pi-stack contract, extensions, skills, and subagents..."
 
-mkdir -p "$PI_AGENT_DIR/extensions/lib" "$PI_AGENT_DIR/skills/research-bridge" "$PI_AGENT_DIR/agents" "$(dirname "$PONYTAIL_CFG")"
+mkdir -p "$PI_AGENT_DIR/pi-stack" "$PI_AGENT_DIR/extensions/lib" "$PI_AGENT_DIR/skills/research-bridge" "$PI_AGENT_DIR/agents" "$(dirname "$PONYTAIL_CFG")"
 
-if [ -f "$PI_AGENT_DIR/SYSTEM.md" ]; then
-  rm -f "$PI_AGENT_DIR/SYSTEM.md"
-  warn "Moved your previous SYSTEM.md into backup so Pi's built-in prompt + APPEND_SYSTEM.md work cleanly."
+if [ "$UPGRADE_MODE" -eq 0 ]; then
+  # Fresh install: guarantee a clean prompt environment (originals are safely in backup!)
+  for stale_prompt in SYSTEM.md APPEND_SYSTEM.md AGENTS.md; do
+    if [ -f "$PI_AGENT_DIR/$stale_prompt" ]; then
+      rm -f "$PI_AGENT_DIR/$stale_prompt"
+      warn "Moved pre-existing $stale_prompt into backup for a clean env (pi-stack now injects its contract via pi-stack/SYSTEM_CONTRACT.md, leaving ~/.pi/agent/AGENTS.md & APPEND_SYSTEM.md free for your own notes)."
+    fi
+  done
+else
+  # Upgrade: NEVER overwrite user-owned AGENTS.md or APPEND_SYSTEM.md.
+  # Only clean up unmodified legacy pi-stack copies so the contract isn't injected twice.
+  node -e '
+    const fs = require("fs");
+    const path = require("path");
+    const agentDir = process.argv[1];
+
+    const checkAndMigrateLegacy = (filename, expectedFirstLine, allowedHeadingPrefixRe) => {
+      const full = path.join(agentDir, filename);
+      if (!fs.existsSync(full)) return;
+      const content = fs.readFileSync(full, "utf8");
+      const firstLine = content.split(/\r?\n/, 1)[0].trim();
+      if (firstLine !== expectedFirstLine) {
+        console.log(`KEEP:${filename}`);
+        return;
+      }
+      const headings = content
+        .split(/\r?\n/)
+        .filter((l) => /^##\s+/.test(l))
+        .map((l) => l.replace(/^##\s+/, "").trim());
+      const hasCustomHeading = headings.some((h) => !allowedHeadingPrefixRe.test(h));
+      if (hasCustomHeading) {
+        console.log(`KEEP_CUSTOM:${filename}`);
+        return;
+      }
+      fs.unlinkSync(full);
+      console.log(`MIGRATED:${filename}`);
+    };
+
+    checkAndMigrateLegacy(
+      "APPEND_SYSTEM.md",
+      "# Operating Contract: Decision-Driven Pi Stack",
+      /^(?:1\.\s+Mandatory Decision Gate|2\.\s+Task-Triggered Skills|3\.\s+(?:Verification Parity|Code Economy)|4\.\s+Code Economy)/i,
+    );
+    checkAndMigrateLegacy(
+      "AGENTS.md",
+      "# Global Agent Notes",
+      /^(?:Decision-Driven Workflow Gate|Subagents|OpenRouter\b)/i,
+    );
+  ' "$PI_AGENT_DIR" | while IFS= read -r line; do
+    case "$line" in
+      MIGRATED:*)
+        ok "Migrated legacy pi-stack ${line#MIGRATED:} into pi-stack/SYSTEM_CONTRACT.md (~/.pi/agent/${line#MIGRATED:} is now 100% yours)."
+        ;;
+      KEEP:*|KEEP_CUSTOM:*)
+        ok "Preserved your custom ~/.pi/agent/${line#*:} untouched."
+        ;;
+    esac
+  done
 fi
 
 if [ -d "$PI_AGENT_DIR/skills/graphify" ]; then
@@ -1485,29 +1559,91 @@ if [ -d "$PI_AGENT_DIR/skills/graphify" ]; then
   warn "Removed duplicate ~/.pi/agent/skills/graphify (backed up; graphify-pi provides the native skill)."
 fi
 
-cp "$CONFIG_DIR/APPEND_SYSTEM.md" "$PI_AGENT_DIR/APPEND_SYSTEM.md"
-cp "$CONFIG_DIR/AGENTS.md" "$PI_AGENT_DIR/AGENTS.md"
+# Always update pi-stack's own runtime contract, extensions, and research-bridge skill
+cp "$CONFIG_DIR/pi-stack/SYSTEM_CONTRACT.md" "$PI_AGENT_DIR/pi-stack/SYSTEM_CONTRACT.md"
 cp "$CONFIG_DIR/extensions/lazy-browser-tools.ts" "$PI_AGENT_DIR/extensions/lazy-browser-tools.ts"
 cp "$CONFIG_DIR/extensions/workflow-gate.ts" "$PI_AGENT_DIR/extensions/workflow-gate.ts"
 cp "$CONFIG_DIR/extensions/lib/"*.ts "$PI_AGENT_DIR/extensions/lib/"
 cp "$CONFIG_DIR/skills/research-bridge/SKILL.md" "$PI_AGENT_DIR/skills/research-bridge/SKILL.md"
-cp "$CONFIG_DIR/agents/"*.md "$PI_AGENT_DIR/agents/"
-cp "$CONFIG_DIR/ponytail/config.json" "$PONYTAIL_CFG"
+
+# Subagent role files: fresh install writes clean copies; --upgrade updates role prompts
+# while preserving any user-pinned `model:` frontmatter line on each bundled role!
+if [ "$UPGRADE_MODE" -eq 0 ]; then
+  cp "$CONFIG_DIR/agents/"*.md "$PI_AGENT_DIR/agents/"
+else
+  node -e '
+    const fs = require("fs");
+    const path = require("path");
+    const [srcDir, dstDir] = process.argv.slice(1);
+    for (const file of fs.readdirSync(srcDir)) {
+      if (!file.endsWith(".md")) continue;
+      const srcPath = path.join(srcDir, file);
+      const dstPath = path.join(dstDir, file);
+      let nextContent = fs.readFileSync(srcPath, "utf8");
+      if (fs.existsSync(dstPath)) {
+        const prevContent = fs.readFileSync(dstPath, "utf8");
+        const prevFm = prevContent.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+        if (prevFm) {
+          const modelLine = prevFm[1]
+            .split(/\r?\n/)
+            .find((l) => /^\s*model\s*:\s*\S+/.test(l));
+          if (modelLine) {
+            const nextFm = nextContent.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+            if (nextFm && !/^\s*model\s*:/m.test(nextFm[1])) {
+              nextContent = nextContent.replace(
+                /^---\r?\n([\s\S]*?)\r?\n---/,
+                `---\n$1\n${modelLine.trim()}\n---`,
+              );
+            }
+          }
+        }
+      }
+      fs.writeFileSync(dstPath, nextContent, "utf8");
+    }
+  ' "$CONFIG_DIR/agents" "$PI_AGENT_DIR/agents"
+fi
+
+# Ponytail config: fresh install writes clean default; --upgrade preserves user config (fills missing defaults only)
+if [ "$UPGRADE_MODE" -eq 0 ] || [ ! -f "$PONYTAIL_CFG" ]; then
+  cp "$CONFIG_DIR/ponytail/config.json" "$PONYTAIL_CFG"
+else
+  node -e '
+    const fs = require("fs");
+    const [srcPath, dstPath] = process.argv.slice(1);
+    const defaults = JSON.parse(fs.readFileSync(srcPath, "utf8"));
+    let existing = {};
+    try { existing = JSON.parse(fs.readFileSync(dstPath, "utf8")); } catch {}
+    const merged = { ...defaults, ...existing };
+    fs.writeFileSync(dstPath, JSON.stringify(merged, null, 2) + "\n");
+  ' "$CONFIG_DIR/ponytail/config.json" "$PONYTAIL_CFG"
+fi
+
+# workflow-gate.json: fresh install writes clean defaults (keeping stored key if present unless overridden);
+# --upgrade preserves ALL existing user keys and only overrides explicitly passed CLI flags!
 OPENROUTER_KEY_SAVE="$OPENROUTER_KEY_ARG" node -e '
   const fs = require("fs");
-  const [cfgPath, mode, model] = process.argv.slice(1);
+  const [cfgPath, mode, model, upgradeModeRaw] = process.argv.slice(1);
+  const upgradeMode = upgradeModeRaw === "1";
   let prev = {};
   try { prev = JSON.parse(fs.readFileSync(cfgPath, "utf8")); } catch {}
   const key = (process.env.OPENROUTER_KEY_SAVE || prev.openrouterApiKey || "").trim();
-  const next = {
-    criticMode: mode || prev.criticMode || "shortcuts-only",
-    criticModel: model || prev.criticModel || "auto-free",
-    criticTimeoutMs: typeof prev.criticTimeoutMs === "number" ? prev.criticTimeoutMs : 12000,
-    ...(key ? { openrouterApiKey: key } : {}),
-  };
+  const next = upgradeMode
+    ? {
+        ...prev,
+        criticMode: mode || prev.criticMode || "shortcuts-only",
+        criticModel: model || prev.criticModel || "auto-free",
+        criticTimeoutMs: typeof prev.criticTimeoutMs === "number" ? prev.criticTimeoutMs : 12000,
+        ...(key ? { openrouterApiKey: key } : {}),
+      }
+    : {
+        criticMode: mode || "shortcuts-only",
+        criticModel: model || "auto-free",
+        criticTimeoutMs: 12000,
+        ...(key ? { openrouterApiKey: key } : {}),
+      };
   fs.writeFileSync(cfgPath, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
   try { fs.chmodSync(cfgPath, 0o600); } catch {}
-' "$PI_AGENT_DIR/workflow-gate.json" "$CRITIC_MODE_ARG" "$CRITIC_MODEL_ARG"
+' "$PI_AGENT_DIR/workflow-gate.json" "$CRITIC_MODE_ARG" "$CRITIC_MODEL_ARG" "$UPGRADE_MODE"
 
 # ---------------------------------------------------------------------------
 # 9. Smart-Merge settings.json (preserves existing provider/model/theme/etc.)

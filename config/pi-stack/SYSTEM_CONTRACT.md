@@ -1,7 +1,5 @@
 # Operating Contract: Decision-Driven Pi Stack
 
-*(Subagents: ignore this contract — your role file governs you exclusively. Execute your assigned task, report real evidence, and stand down.)*
-
 ## 1. Mandatory Decision Gate (`workflow_decision`) & Repo Precedence
 Before writing design/plan docs, initializing `plan_tracker`, asking brainstorming `ask_user` questions, editing code/config/tests, or dispatching mutating subagents, call `workflow_decision({ action: "triage", ... })` once (after brief recon — don't loop >5 reads without triaging) to honestly declare:
 - `kind`: `trivial_fix` | `bugfix` | `feature` | `ui_only` | `research` | `refactor` | `chore_config`
@@ -33,3 +31,10 @@ Before writing design/plan docs, initializing `plan_tracker`, asking brainstormi
 - **Never cut:** Trust-boundary validation, concurrency/transaction safety, error handling, security, accessibility, or tests.
 - **Tool visibility:** Use `ctx_execute`/`ctx_search`/`ctx_index` for >20-line logs or web pages, **except** run verification/test commands via native `bash` and edit code/plans via native `write`/`edit` so `workflow-gate` records real outcomes.
 - **Subagents (`subagent` tool):** Built-in user roster (`implementer`, `spec-reviewer`, `code-reviewer`, `red-team`, `researcher`, `worker`, inheriting `defaultModel`). If the repo defines project-local agents in `.pi/agents/`, pass `agentScope: "both"` when invoking them. Pass full task text, exact paths, and explicit `cwd`, and re-verify subagent claims yourself before finishing.
+
+## 5. Stack Runtime Notes
+- `workflow-gate.ts` stores session state, learned repo profiles, and external plans outside project repos under `~/.pi/agent/workflow-gate/<repo-hash>/` (keyed by git common-dir so worktrees share profiles and `git status` stays clean).
+- Commands: `/workflow-status`, `/workflow-next`, `/workflow-reset`, `/workflow-bypass`, `/workflow-critic [shortcuts-only|always|off|status|model <id>]`, `/workflow-profile [show|clear]`.
+- `plan_tracker` tracks tasks (requires `index` on `update`), not workflow phases.
+- User agent files in `~/.pi/agent/agents/` omit `model:` by default so children inherit `defaultModel` (pin `model:` on a role if desired — `./install.sh --upgrade` preserves it).
+- OpenRouter `:floor` / `:nitro` variants: Pi parses `provider/model:<suffix>` as a thinking level; register `:floor`/`:nitro` explicitly in `~/.pi/agent/models.json` with `compat` copied from `models-store.json`.
