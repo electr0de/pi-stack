@@ -77,13 +77,22 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
   };
 
   // Defer Chrome DevTools on fresh session start so non-UI sessions pay zero schema overhead.
-  // Skip disabling when resuming an existing session (entries > 0) so resumed UI sessions stay cache-pinned.
+  // Skip disabling ONLY when resuming an existing session that already has user/assistant messages
+  // (Pi 1.12+ pre-populates model_change/thinking_level_change entries before Turn 1).
   for (const ev of ["session_start", "session_switch"] as const) {
     pi.on(ev, async (_event, ctx) => {
-      const hasPriorEntries =
-        typeof (ctx as any)?.sessionManager?.getEntries === "function" &&
-        ((ctx as any).sessionManager.getEntries() || []).length > 0;
-      if (hasPriorEntries) return;
+      const entries =
+        typeof (ctx as any)?.sessionManager?.getEntries === "function"
+          ? (ctx as any).sessionManager.getEntries() || []
+          : [];
+      const hasConversationMessages =
+        Array.isArray(entries) &&
+        entries.some(
+          (e: any) =>
+            e?.type === "message" &&
+            (e?.message?.role === "user" || e?.message?.role === "assistant"),
+        );
+      if (hasConversationMessages) return;
       const { changed, total } = setChromeTools(false);
       if (total > 0 && !chromeEnv.usable) {
         ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "dim", `browser: unavailable (${chromeEnv.reason})`));

@@ -4,18 +4,51 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+export interface LocalSkillInfo {
+  name: string;
+  path: string;
+  description: string;
+  source: "project" | "user" | "package";
+}
+
+export interface LocalAgentInfo {
+  name: string;
+  path: string;
+  description: string;
+  readOnly: boolean;
+}
+
+export interface RepoContract {
+  agentsHash: string;
+  forbidsCommits: boolean;
+  forbidsPlanFilesInRepo: boolean;
+  forbidsUnsolicitedTests: boolean;
+  mandatorySkills: string[];
+  planningArtifactHint: string;
+  summaryBullets: string[];
+}
+
 export interface RepoProfile {
   repoId: string;
   repoRoot: string;
   manifestFingerprint: string;
+  agentsHash: string;
   ecosystems: string[];
   discoveredTestCommands: string[];
   defaultBranch: string | null;
   forbidsCommits: boolean;
+  forbidsPlanFilesInRepo: boolean;
+  forbidsUnsolicitedTests: boolean;
+  hasTestFiles: boolean;
   hasGraphify: boolean;
   hasFrontendMarkers: boolean;
   hasNextOrNuxt: boolean;
   agentsNotesSummary: string;
+  agentsNotesFull: string;
+  projectSkills: LocalSkillInfo[];
+  projectAgents: LocalAgentInfo[];
+  installedSkills: Record<string, LocalSkillInfo>;
+  deterministicContract: RepoContract;
   summary: string;
 }
 
@@ -27,6 +60,7 @@ export interface LearnedRepoProfile {
   verifiedBrowserCommands: string[];
   nonUiPaths: string[];
   uiPaths: string[];
+  repoContract?: RepoContract;
   updatedAt: string;
 }
 
@@ -110,6 +144,10 @@ export function getWorktreeStatePath(cwd: string): string {
   return path.join(getWorkflowGateStorageRoot(), repoId, `state-${worktreeId}.json`);
 }
 
+export function getExternalPlansDir(cwd: string): string {
+  return path.join(getRepoStorageDir(cwd), "plans");
+}
+
 function readBounded(filePath: string, maxBytes = 32768): string | null {
   try {
     const st = fs.statSync(filePath);
@@ -163,6 +201,223 @@ function detectDefaultBranch(root: string): string | null {
   return null;
 }
 
+function parseFrontmatterField(raw: string, field: string): string {
+  const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fm) return "";
+  const lines = fm[1].split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(new RegExp(`^${field}\\s*:\\s*(.*)$`, "i"));
+    if (!m) continue;
+    const val = m[1].trim();
+    if (val && val !== ">" && val !== ">-" && val !== "|" && val !== "|-") {
+      return val.replace(/^["']|["']$/g, "").trim();
+    }
+    const collected: string[] = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (/^[ \t]+/.test(lines[j])) {
+        collected.push(lines[j].trim());
+      } else {
+        break;
+      }
+    }
+    return collected.join(" ").trim();
+  }
+  return "";
+}
+
+function discoverSkillsInRoot(
+  skillsRoot: string,
+  source: LocalSkillInfo["source"],
+  out: LocalSkillInfo[],
+): void {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(skillsRoot, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const ent of entries) {
+    if (!ent.isDirectory() && !ent.isSymbolicLink()) continue;
+    const skillFile = path.join(skillsRoot, ent.name, "SKILL.md");
+    const raw = readBounded(skillFile, 4096);
+    if (!raw) continue;
+    const fmName = parseFrontmatterField(raw, "name");
+    const name = (fmName || ent.name).trim().toLowerCase();
+    if (!name || !/^[a-z0-9._-]+$/i.test(name)) continue;
+    const description = parseFrontmatterField(raw, "description").slice(0, 260);
+    out.push({
+      name,
+      path: path.resolve(skillFile),
+      description,
+      source,
+    });
+  }
+}
+
+export function discoverInstalledSkills(repoRoot: string): {
+  projectSkills: LocalSkillInfo[];
+  installedSkills: Record<string, LocalSkillInfo>;
+} {
+  const projectSkills: LocalSkillInfo[] = [];
+  const all: LocalSkillInfo[] = [];
+
+  // 1. Project-local skills (.pi/skills/*/SKILL.md) — highest priority
+  discoverSkillsInRoot(path.join(repoRoot, ".pi", "skills"), "project", projectSkills);
+  all.push(...projectSkills);
+
+  // 2. User-level skills (~/.agents/skills, ~/.pi/agent/skills)
+  const homeDir = os.homedir();
+  const agentDir = getAgentDir();
+  discoverSkillsInRoot(path.join(homeDir, ".agents", "skills"), "user", all);
+  discoverSkillsInRoot(path.join(agentDir, "skills"), "user", all);
+
+  // 3. Installed npm package skills (~/.pi/agent/npm/node_modules/*/skills and @scope/*/skills)
+  const nmDir = path.join(agentDir, "npm", "node_modules");
+  try {
+    const pkgs = fs.readdirSync(nmDir, { withFileTypes: true });
+    for (const pkg of pkgs) {
+      if (!pkg.isDirectory() && !pkg.isSymbolicLink()) continue;
+      if (pkg.name.startsWith("@")) {
+        try {
+          const scoped = fs.readdirSync(path.join(nmDir, pkg.name), { withFileTypes: true });
+          for (const sp of scoped) {
+            if (!sp.isDirectory() && !sp.isSymbolicLink()) continue;
+            discoverSkillsInRoot(path.join(nmDir, pkg.name, sp.name, "skills"), "package", all);
+            discoverSkillsInRoot(path.join(nmDir, pkg.name, sp.name, "pi", "skills"), "package", all);
+          }
+        } catch {
+          // ignore
+        }
+      } else {
+        discoverSkillsInRoot(path.join(nmDir, pkg.name, "skills"), "package", all);
+        discoverSkillsInRoot(path.join(nmDir, pkg.name, "pi", "skills"), "package", all);
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  const installedSkills: Record<string, LocalSkillInfo> = {};
+  for (const s of all) {
+    if (!installedSkills[s.name]) {
+      installedSkills[s.name] = s;
+    }
+  }
+  return { projectSkills, installedSkills };
+}
+
+export function discoverProjectAgents(repoRoot: string): LocalAgentInfo[] {
+  const dir = path.join(repoRoot, ".pi", "agents");
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const out: LocalAgentInfo[] = [];
+  for (const ent of entries) {
+    if (!ent.isFile() || !ent.name.endsWith(".md")) continue;
+    const full = path.join(dir, ent.name);
+    const raw = readBounded(full, 4096);
+    if (!raw) continue;
+    const fmName = parseFrontmatterField(raw, "name");
+    const name = (fmName || ent.name.replace(/\.md$/i, "")).trim();
+    if (!name || name.includes("/") || name.includes("\\") || name.includes("..")) continue;
+    const description = parseFrontmatterField(raw, "description").slice(0, 220);
+    const toolsRaw = parseFrontmatterField(raw, "tools");
+    const tools = toolsRaw
+      .replace(/^\[|\]$/g, "")
+      .split(",")
+      .map((t) => t.trim().replace(/^['"]|['"]$/g, "").toLowerCase())
+      .filter(Boolean);
+    const readOnly = tools.length > 0 && !tools.some((t) => t === "write" || t === "edit");
+    out.push({ name, path: path.resolve(full), description, readOnly });
+  }
+  return out;
+}
+
+export function extractDeterministicRepoContract(
+  agentsFull: string,
+  agentsHash: string,
+  projectSkills: LocalSkillInfo[],
+): RepoContract {
+  const text = String(agentsFull || "");
+  // Distinguish blanket commit bans ("never commit unless asked", "the human commits")
+  // from normal hygiene rules ("never commit secrets/.env", "do not commit directly to main").
+  const scopedCommitHygieneRe =
+    /\b(?:never|do\s+not|don'?t)\s+(?:run\s+)?(?:git\s+)?commits?\b[^\n.]{0,80}\b(?:secrets?|\.env\b|credentials?|api\s*keys?|tokens?|passwords?|node_modules|directly\s+to\s+(?:main|master)|to\s+(?:main|master)|broken|untested|generated|build|dist|vendor|large\s+files?|binary|plan\s+files?|docs\/plans)\b/i;
+  let forbidsCommits = /\b(?:the\s+)?(?:human|user)\s+commits\b/i.test(text);
+  if (!forbidsCommits) {
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (scopedCommitHygieneRe.test(line)) continue;
+      if (
+        /\b(?:never|do\s+not|don'?t)\s+(?:run\s+)?(?:git\s+)?commit(?:\s+or\s+push)?(?:\s+(?:unless|without\s+(?:explicit\s+)?(?:user|human|asking|permission)|changes|code|anything|automatically)|\s*[.,;!\n]|$)/i.test(
+          line,
+        )
+      ) {
+        forbidsCommits = true;
+        break;
+      }
+    }
+  }
+
+  const forbidsPlanFilesInRepo =
+    /\bnot\s+as\s+plan\s+files?\b/i.test(text) ||
+    /\b(?:never|do\s+not|don'?t)\s+(?:create|write|add|commit|keep)\s+(?:docs\/plans|plan\s+files?)\b/i.test(text) ||
+    /\btrack\s+work\s+as\s+(?:github\s+issues?|linear|jira|tickets?)\b/i.test(text);
+
+  const forbidsUnsolicitedTests =
+    /\b(?:don'?t|do\s+not|never)\s+add\s+(?:other|new|extra|unsolicited|additional)\s+tests?\b/i.test(text) ||
+    /\bno\s+unsolicited\s+tests?\b/i.test(text);
+
+  let planningArtifactHint = "";
+  if (/\b(?:gh\s+issue|github\s+issues?)\b/i.test(text)) {
+    planningArtifactHint = "GitHub issues";
+  } else if (/\blinear\s+(?:issues?|tickets?)\b/i.test(text)) {
+    planningArtifactHint = "Linear issues";
+  } else if (/\bjira\s+(?:issues?|tickets?)\b/i.test(text)) {
+    planningArtifactHint = "Jira tickets";
+  }
+
+  const mandatorySkills: string[] = [];
+  for (const sk of projectSkills) {
+    const escaped = sk.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const mentionedMandatory =
+      new RegExp(`\\b${escaped}\\b[^\\n]{0,180}\\b(?:every|always|mandatory|must\\s+load|all\\s+tasks?)\\b`, "i").test(text) ||
+      new RegExp(`\\b(?:every|always|mandatory|must\\s+load|load\\s+this\\s+skill)\\b[^\\n]{0,180}\\b${escaped}\\b`, "i").test(text) ||
+      /\b(?:whenever\s+working\s+on|every\s+(?:task|development))\b/i.test(sk.description);
+    if (mentionedMandatory || (projectSkills.length === 1 && new RegExp(`\\b${escaped}\\b`, "i").test(text))) {
+      mandatorySkills.push(sk.name);
+    }
+  }
+
+  const summaryBullets: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.replace(/^[-*]\s+/, "").trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("```") || trimmed.length < 18) continue;
+    if (
+      /\b(?:never|do\s+not|don'?t|always|must|track\s+work\s+as|load\s+this\s+skill|human\s+commits)\b/i.test(
+        trimmed,
+      )
+    ) {
+      summaryBullets.push(trimmed.replace(/\*\*/g, "").slice(0, 180));
+      if (summaryBullets.length >= 6) break;
+    }
+  }
+
+  return {
+    agentsHash,
+    forbidsCommits,
+    forbidsPlanFilesInRepo,
+    forbidsUnsolicitedTests,
+    mandatorySkills,
+    planningArtifactHint,
+    summaryBullets,
+  };
+}
+
 export function discoverRepoProfile(cwd: string): RepoProfile {
   const { repoId, repoRoot } = resolveRepoKey(cwd);
   const root = repoRoot;
@@ -178,6 +433,7 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
 
   let hasFrontendMarkers = false;
   let hasNextOrNuxt = false;
+  let hasExplicitTestScript = false;
 
   // 1. package.json
   const pkgRaw = readBounded(path.join(root, "package.json"));
@@ -193,6 +449,7 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
         const val = String(v ?? "");
         if (/(?:^|:|-|_)tests?(?:$|:|-|_)|(?:^|:|-|_)specs?(?:$|:|-|_)|^check$|^ci$/i.test(k) ||
             /\b(?:vitest|jest|mocha|playwright|cypress|ava|tap|node\s+--test|pytest)\b/i.test(val)) {
+          if (!/no test specified/i.test(val)) hasExplicitTestScript = true;
           if (k === "test") {
             addUniq(discoveredTestCommands, "npm test");
             addUniq(discoveredTestCommands, "pnpm test");
@@ -325,14 +582,71 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
   }
 
   const hasGraphify = fs.existsSync(path.join(root, "graphify-out", "GRAPH_REPORT.md"));
+  let hasTestFiles = hasExplicitTestScript;
+  if (!hasTestFiles) {
+    for (const testDir of ["tests", "test", "__tests__", "spec", "specs"]) {
+      const full = path.join(root, testDir);
+      try {
+        if (fs.statSync(full).isDirectory() && fs.readdirSync(full).length > 0) {
+          hasTestFiles = true;
+          break;
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (!hasTestFiles) {
+    const scanForTestFile = (dir: string, depth: number): boolean => {
+      if (depth > 2) return false;
+      let ents: fs.Dirent[];
+      try {
+        ents = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return false;
+      }
+      for (const e of ents) {
+        if (e.isSymbolicLink()) continue;
+        if (e.isFile()) {
+          const lower = e.name.toLowerCase();
+          if (/\.(?:test|spec)\.[a-z0-9]+$/.test(lower) || /^test_[^/]+\.[a-z0-9]+$/.test(lower) || /_test\.[a-z0-9]+$/.test(lower)) {
+            return true;
+          }
+        } else if (e.isDirectory() && !e.name.startsWith(".") && e.name !== "node_modules" && e.name !== ".venv" && e.name !== "venv") {
+          if (scanForTestFile(path.join(dir, e.name), depth + 1)) return true;
+        }
+      }
+      return false;
+    };
+    hasTestFiles = scanForTestFile(root, 0);
+  }
   const defaultBranch = detectDefaultBranch(root);
-  const agentsRaw = readBounded(path.join(root, "AGENTS.md"), 4096);
-  const agentsNotesSummary = agentsRaw
-    ? agentsRaw.split(/\r?\n/).slice(0, 40).join("\n").slice(0, 1400)
+  const instructionChunks: string[] = [];
+  for (const candidate of ["AGENTS.md", path.join(".pi", "AGENTS.md"), "CLAUDE.md"]) {
+    const content = readBounded(path.join(root, candidate), 16384);
+    if (content && content.trim()) {
+      instructionChunks.push(content.trim());
+    }
+  }
+  const agentsNotesFull = instructionChunks.join("\n\n").slice(0, 16384);
+  const agentsHash = agentsNotesFull
+    ? crypto.createHash("sha256").update(agentsNotesFull).digest("hex").slice(0, 16)
     : "";
-  const forbidsCommits = /\b(?:never|do\s+not|don'?t)\s+(?:run\s+)?(?:git\s+)?commits?\b/i.test(
-    agentsNotesSummary,
-  );
+  const { projectSkills, installedSkills } = discoverInstalledSkills(root);
+  const projectAgents = discoverProjectAgents(root);
+  const deterministicContract = extractDeterministicRepoContract(agentsNotesFull, agentsHash, projectSkills);
+
+  const agentsNotesSummary =
+    deterministicContract.summaryBullets.length > 0
+      ? deterministicContract.summaryBullets.map((b) => `- ${b}`).join("\n").slice(0, 1400)
+      : agentsNotesFull
+          .split(/\r?\n/)
+          .slice(0, 40)
+          .join("\n")
+          .slice(0, 1400);
+  const forbidsCommits = deterministicContract.forbidsCommits;
+  const forbidsPlanFilesInRepo = deterministicContract.forbidsPlanFilesInRepo;
+  const forbidsUnsolicitedTests = deterministicContract.forbidsUnsolicitedTests;
 
   // Compact directory listing (top-level only) for Decision Judge context
   let topEntries: string[] = [];
@@ -351,6 +665,10 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
     `discovered_tests: ${discoveredTestCommands.slice(0, 10).join(" | ") || "(none detected)"}`,
     `default_branch: ${defaultBranch || "main/master"}`,
     `forbids_commits: ${forbidsCommits}`,
+    `forbids_plan_files_in_repo: ${forbidsPlanFilesInRepo}`,
+    `forbids_unsolicited_tests: ${forbidsUnsolicitedTests}`,
+    `project_skills: ${projectSkills.map((s) => s.name).join(", ") || "(none)"}`,
+    `project_agents: ${projectAgents.map((a) => a.name).join(", ") || "(none)"}`,
     `frontend_markers: ${hasFrontendMarkers}${hasNextOrNuxt ? " (next/nuxt)" : ""}`,
     `graphify: ${hasGraphify}`,
   ];
@@ -359,19 +677,32 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
     repoId,
     repoRoot,
     manifestFingerprint: hash.digest("hex").slice(0, 16),
+    agentsHash,
     ecosystems,
     discoveredTestCommands,
     defaultBranch,
     forbidsCommits,
+    forbidsPlanFilesInRepo,
+    forbidsUnsolicitedTests,
+    hasTestFiles,
     hasGraphify,
     hasFrontendMarkers,
     hasNextOrNuxt,
     agentsNotesSummary,
+    agentsNotesFull,
+    projectSkills,
+    projectAgents,
+    installedSkills,
+    deterministicContract,
     summary: summaryLines.join("\n"),
   };
 }
 
-export function loadLearnedProfile(cwd: string, currentFingerprint: string): LearnedRepoProfile {
+export function loadLearnedProfile(
+  cwd: string,
+  currentFingerprint: string,
+  currentAgentsHash = "",
+): LearnedRepoProfile {
   const dir = getRepoStorageDir(cwd);
   const filePath = path.join(dir, "profile.json");
   const { repoRoot } = resolveRepoKey(cwd);
@@ -393,6 +724,30 @@ export function loadLearnedProfile(cwd: string, currentFingerprint: string): Lea
     if (!Number.isFinite(age) || age > MAX_PROFILE_AGE_MS) return fresh;
     // Auto-invalidate verified test commands if repo manifests changed; keep explicit nonUiPaths/uiPaths unless expired
     const sameManifest = raw.manifestFingerprint === currentFingerprint;
+    const savedContract = raw.repoContract;
+    const validContract: RepoContract | undefined =
+      savedContract &&
+      typeof savedContract === "object" &&
+      typeof savedContract.agentsHash === "string" &&
+      savedContract.agentsHash === currentAgentsHash &&
+      currentAgentsHash.length > 0
+        ? {
+            agentsHash: savedContract.agentsHash,
+            forbidsCommits: Boolean(savedContract.forbidsCommits),
+            forbidsPlanFilesInRepo: Boolean(savedContract.forbidsPlanFilesInRepo),
+            forbidsUnsolicitedTests: Boolean(savedContract.forbidsUnsolicitedTests),
+            mandatorySkills: Array.isArray(savedContract.mandatorySkills)
+              ? savedContract.mandatorySkills.filter((x: unknown): x is string => typeof x === "string")
+              : [],
+            planningArtifactHint:
+              typeof savedContract.planningArtifactHint === "string"
+                ? savedContract.planningArtifactHint
+                : "",
+            summaryBullets: Array.isArray(savedContract.summaryBullets)
+              ? savedContract.summaryBullets.filter((x: unknown): x is string => typeof x === "string").slice(0, 6)
+              : [],
+          }
+        : undefined;
     return {
       version: 1,
       repoRoot,
@@ -409,6 +764,7 @@ export function loadLearnedProfile(cwd: string, currentFingerprint: string): Lea
       uiPaths: Array.isArray(raw.uiPaths)
         ? raw.uiPaths.filter((x: unknown) => typeof x === "string")
         : [],
+      ...(validContract ? { repoContract: validContract } : {}),
       updatedAt: String(raw.updatedAt || new Date().toISOString()),
     };
   } catch {

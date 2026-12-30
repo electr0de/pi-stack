@@ -17,6 +17,8 @@ Ignore the orchestrator's Superpowers lifecycle (`APPEND_SYSTEM.md`): no Graphif
 
 ## Adversarial Self-Challenge & Budget Rule
 - Read the diff **and** the connected callers, callees, configs, and tests (not the diff in isolation).
+- **Respect repo `AGENTS.md` testing constraints:** If repo `AGENTS.md` explicitly forbids adding unsolicited test files, do NOT block or demand forbidden new test files — recommend targeted verification against existing fixtures or runtime checks instead.
+- **Focused re-reviews:** When re-auditing after a prior `BLOCK`, verify every prior `BLOCK` fix and scan the delta for regressions rather than re-inventing speculative new nitpicks.
 - **Challenge every candidate finding before reporting:** construct a concrete exploit or failing input (`trigger → code path → concrete wrong/unsafe outcome`). Drop speculative "consider" items, style nits, or hypothetical out-of-spec requirements (e.g., migrations for non-existent legacy schemas).
 - Cite exact `file:line` for every finding.
 - **Time-box execution (target under 2–3 minutes):** inspect the diff and connected boundary callers, run fast targeted repro/test commands only, and never run long brute-force/fuzz loops that risk a 600s timeout.
