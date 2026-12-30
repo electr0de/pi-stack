@@ -17,11 +17,14 @@ import {
 } from "./lib/repo-profile.ts";
 import {
   getDirectOpenRouterKey,
+  hasRedirectOrPivotCue,
+  isShortContinuationReply,
   judgeAmbiguousTestOutput,
   judgeCustomTestCommand,
   judgeExecutionStrategy,
   judgeExitIntent,
   judgeReviewVerdict,
+  judgeTaskTransition,
   judgeTriageDecision,
   judgeUiFile,
   judgeUserApprovalIntent,
@@ -1152,10 +1155,14 @@ export class WorkflowGate {
 
   applyTriageDecision(
     decision: TriageDecisionInput,
-    meta?: { judgeModel?: string; judgeReason?: string },
+    meta?: { action?: "triage" | "re_triage"; judgeModel?: string; judgeReason?: string },
   ): { ok: true } | { ok: false; reason: string } {
+    // If a brand-new `triage` arrives after the previous task already finished, start clean!
+    if (meta?.action === "triage" && this.state.phases.finish === "complete") {
+      this.reset();
+    }
     const prev = this.state.triage;
-    // Prevent re_triage downgrades once awaiting approval or once code has been edited!
+    // Prevent re_triage downgrades once awaiting approval or once code has been edited in an active task!
     if (this.isAwaitingApproval() && !decision.needsBrainstorm) {
       return {
         ok: false,
@@ -1164,7 +1171,7 @@ export class WorkflowGate {
       };
     }
     const effective: TriageDecisionInput = { ...decision };
-    if (this.state.codeEdited && prev) {
+    if (this.state.codeEdited && prev && (meta?.action === "re_triage" || this.state.phases.finish !== "complete")) {
       if (prev.needsRedTeam) effective.needsRedTeam = true;
       if (prev.needsBrowserVerify) effective.needsBrowserVerify = true;
       if (prev.verifyMethod !== "none_docs" && effective.verifyMethod === "none_docs") {
@@ -1186,7 +1193,11 @@ export class WorkflowGate {
       this.state.planApproved = true;
       if (effective.kind === "bugfix") {
         this.advanceForward("brainstorm", true);
-      } else if (effective.kind === "trivial_fix" || effective.kind === "chore_config") {
+      } else if (
+        effective.kind === "trivial_fix" ||
+        effective.kind === "chore_config" ||
+        effective.kind === "ui_only"
+      ) {
         this.advanceForward("execute", false);
       }
     }
@@ -2102,20 +2113,26 @@ export class WorkflowGate {
         };
       }
 
-      // Scope-Drift Auto-Escalation: if model declared `trivial_fix` (`needsBrainstorm: false`, `needsRedTeam: false`),
-      // touching a 2nd distinct source file forces `re_triage`!
+      // Scope-Drift Auto-Escalation: if model declared a lightweight 1-file task
+      // (`trivial_fix`, or a judge-approved lightweight `ui_only` tweak with needsBrainstorm=false & needsRedTeam=false),
+      // touching a 2nd distinct non-test source file forces `re_triage`!
+      const isLightweightSingleFile =
+        this.state.triage?.kind === "trivial_fix" ||
+        (this.state.triage?.kind === "ui_only" &&
+          !this.state.triage.needsBrainstorm &&
+          !this.state.triage.needsRedTeam);
       if (
         isCodeFile(rel) &&
         !isTestFile(rel) &&
-        this.state.triage?.kind === "trivial_fix" &&
+        isLightweightSingleFile &&
         this.state.editedSourceFiles.length >= 1 &&
         !this.state.editedSourceFiles.includes(rel)
       ) {
         return {
           gate: "scope_drift",
           reason:
-            `⚠️ WORKFLOW GATE [SCOPE DRIFT DETECTED]: You triaged this task as \`trivial_fix\` (1 file) and already edited \`${this.state.editedSourceFiles[0]}\`, ` +
-            `but now want to edit a 2nd source file (\`${rel}\`). Call workflow_decision({ action: "re_triage", kind: "feature" | "bugfix" | "refactor", ... }) to reassess scope before editing.`,
+            `⚠️ WORKFLOW GATE [SCOPE DRIFT DETECTED]: You triaged this task as a lightweight 1-file \`${this.state.triage?.kind}\` and already edited \`${this.state.editedSourceFiles[0]}\`, ` +
+            `but now want to edit a 2nd source file (\`${rel}\`). Call workflow_decision({ action: "re_triage", kind: "feature" | "bugfix" | "refactor" | "ui_only", needsBrainstorm: true, needsRedTeam: true, ... }) to reassess scope before editing.`,
         };
       }
 
@@ -2693,7 +2710,7 @@ const DECISION_PARAMS: any = {
     needsBrainstorm: {
       type: "boolean",
       description:
-        "true for features, UI redesigns, refactors, multi-file changes, or ambiguous specs; false for 1-file trivial fixes, clear bug investigations, or pure research.",
+        "true for features, full UI redesigns/new screens, refactors, multi-file changes, or ambiguous specs; false for 1-file trivial fixes, 1-file CSS/palette tweaks, clear bug investigations, or pure research.",
     },
     needsBrowserVerify: {
       type: "boolean",
@@ -2703,7 +2720,7 @@ const DECISION_PARAMS: any = {
     needsRedTeam: {
       type: "boolean",
       description:
-        "true for non-trivial features, bugfixes, UI work, or refactors; false for trivial 1-file fixes, chores, or pure research.",
+        "true for non-trivial features, bugfixes, multi-file UI work, or refactors; false for trivial 1-file fixes, 1-file CSS/palette tweaks, chores, or pure research.",
     },
     skillsToLoad: {
       type: "array",
@@ -2783,11 +2800,19 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
   let gate = new WorkflowGate();
   let initialTaskPrompt = "";
   let lastUserPrompt = "";
+  let activeRedirection = "";
+  let lastTurnAborted = false;
+  let abandonedPriorCodeWarning = false;
   const chromeEnv = detectChromeAvailability();
   const pendingSubagentSnapshots = new Map<string, { cwd: string; snapshot: Map<string, number> }>();
 
   const hasChromeToolsInstalled = () =>
     chromeEnv.usable && pi.getAllTools().some((t) => t.name.startsWith("chrome_"));
+
+  const refreshRepoProfiles = () => {
+    repoProfile = discoverRepoProfile(cwd);
+    learnedProfile = loadLearnedProfile(cwd, repoProfile.manifestFingerprint);
+  };
 
   const syncUi = (ctx: any) => {
     if (!ctx?.ui?.setStatus) return;
@@ -2804,11 +2829,26 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     syncUi(ctx);
   };
 
+  const startNewTask = (
+    newPrompt: string,
+    ctx: any,
+    opts?: { abandonedCodeEdited?: boolean },
+  ) => {
+    gate.reset();
+    initialTaskPrompt = newPrompt;
+    lastUserPrompt = newPrompt;
+    activeRedirection = "";
+    lastTurnAborted = false;
+    abandonedPriorCodeWarning = Boolean(opts?.abandonedCodeEdited);
+    pendingSubagentSnapshots.clear();
+    refreshRepoProfiles();
+    persistAndSync(ctx);
+  };
+
   for (const ev of ["session_start", "session_switch"] as const) {
     pi.on(ev, async (_event, ctx) => {
       cwd = ctx?.cwd || process.cwd();
-      repoProfile = discoverRepoProfile(cwd);
-      learnedProfile = loadLearnedProfile(cwd, repoProfile.manifestFingerprint);
+      refreshRepoProfiles();
       judgeConfig = loadJudgeConfig();
       const hasPriorEntries =
         typeof (ctx as any)?.sessionManager?.getEntries === "function" &&
@@ -2823,6 +2863,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         gate = new WorkflowGate();
         initialTaskPrompt = "";
         lastUserPrompt = "";
+        activeRedirection = "";
+        lastTurnAborted = false;
+        abandonedPriorCodeWarning = false;
       }
       syncUi(ctx);
     });
@@ -2831,13 +2874,79 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
   pi.on("input", async (event, ctx) => {
     if ((event as any)?.source === "extension") return;
     const text = String(event?.text ?? "").trim();
-    if (text) {
-      if (!initialTaskPrompt) initialTaskPrompt = text;
-      lastUserPrompt = text;
-    }
     const skill = parseSkillFromText(text);
-    // Slash skills (/skill:executing-plans, /skill:subagent-driven-development, etc.) are deterministic
-    if (skill || !gate.isAwaitingApproval() || !text) {
+    const isSlashCommand = text.startsWith("/");
+
+    if (!text) return;
+
+    // 1. Deterministic slash commands / skills never trigger a new-task pivot
+    if (skill || isSlashCommand) {
+      lastTurnAborted = false;
+      lastUserPrompt = text;
+      if (gate.onInput(text)) persistAndSync(ctx);
+      return;
+    }
+
+    // 2. Idle gate (no task started yet): always replace initialTaskPrompt so greetings never stick
+    if (!gate.isActive()) {
+      initialTaskPrompt = text;
+      lastUserPrompt = text;
+      activeRedirection = "";
+      lastTurnAborted = false;
+      return;
+    }
+
+    // 3. Deterministic post-finish boundary: previous task is completely done -> start fresh task (0 LLM calls!)
+    if (gate.state.phases.finish === "complete") {
+      startNewTask(text, ctx);
+      return;
+    }
+
+    // 4. Interrupt (Escape/abort), ready-but-unmerged prior task, or explicit redirect/pivot cue ->
+    //    consult Atomic Micro-Critic #9 (judgeTaskTransition) to classify continuation vs steer vs pivot_new_task!
+    const wasInterrupted = lastTurnAborted;
+    lastTurnAborted = false;
+    const priorTaskReady =
+      !gate.isAwaitingApproval() &&
+      (gate.state.codeEdited || gate.state.triage?.kind === "research") &&
+      gate.evaluateExitReadiness({ chromeAvailable: hasChromeToolsInstalled() }).ready;
+    const redirectCue = hasRedirectOrPivotCue(text);
+
+    if ((wasInterrupted || priorTaskReady || redirectCue) && !isShortContinuationReply(text)) {
+      const tr = await judgeTaskTransition(ctx, judgeConfig, {
+        previousTaskPrompt: initialTaskPrompt || gate.state.triage?.reason || "",
+        previousTaskKind: gate.state.triage?.kind || "unknown",
+        currentPhase: gate.state.currentPhase || "active",
+        wasInterrupted,
+        readinessReady: priorTaskReady,
+        userMessage: text,
+      });
+      if (tr.transition === "pivot_new_task") {
+        startNewTask(text, ctx, { abandonedCodeEdited: gate.state.codeEdited && !priorTaskReady });
+        return;
+      }
+      if (tr.transition === "steer") {
+        activeRedirection = text;
+        lastUserPrompt = text;
+        gate.state.lastExitPromptSignature = undefined;
+        if (gate.isAwaitingApproval()) {
+          gate.applyApprovalIntent("revise");
+          persistAndSync(ctx);
+          return;
+        }
+        persistAndSync(ctx);
+      }
+    }
+
+    // Any normal active-task message clears the exit-prompt latch so redirected/continued work is re-checked
+    if (gate.state.lastExitPromptSignature) {
+      gate.state.lastExitPromptSignature = undefined;
+      persistAndSync(ctx);
+    }
+    if (!initialTaskPrompt) initialTaskPrompt = text;
+    lastUserPrompt = text;
+
+    if (!gate.isAwaitingApproval()) {
       if (gate.onInput(text)) persistAndSync(ctx);
       return;
     }
@@ -2891,6 +3000,18 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         reason: String(params.reason || "").trim(),
       };
 
+      // Always refresh repoProfile before triaging so files/manifests/git repos created
+      // earlier in the same session are accurately visible to the Decision Judge!
+      refreshRepoProfiles();
+
+      // Safety net: if model invokes fresh `triage` after prior task completed (e.g. resumed session),
+      // clear completed state so stale prior-task flags cannot leak into the new task.
+      if (params.action === "triage" && gate.state.phases.finish === "complete") {
+        gate.reset();
+        if (lastUserPrompt) initialTaskPrompt = lastUserPrompt;
+        activeRedirection = "";
+      }
+
       // Reject no-op test commands deterministically
       if (decision.testCommand && isNoOpCommand(decision.testCommand)) {
         return {
@@ -2905,8 +3026,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         };
       }
 
-      const effectivePrompt =
-        initialTaskPrompt && lastUserPrompt && lastUserPrompt !== initialTaskPrompt
+      const effectivePrompt = activeRedirection
+        ? `${initialTaskPrompt || ""}\n\nUser redirection (authoritative): ${activeRedirection}`.trim()
+        : initialTaskPrompt && lastUserPrompt && lastUserPrompt !== initialTaskPrompt
           ? `${initialTaskPrompt}\n\nLatest follow-up: ${lastUserPrompt}`
           : initialTaskPrompt || lastUserPrompt;
 
@@ -2960,18 +3082,33 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         }
       }
 
-      // Deterministic invariant: feature, refactor, and ui_only ALWAYS require brainstorm & red-team
-      // even if the user provided a detailed spec (prevents the model or a lenient judge from skipping design approval),
-      // unless the user explicitly clicked Override in the interactive prompt.
-      if (
-        !userExplicitOverride &&
-        (decision.kind === "feature" || decision.kind === "refactor" || decision.kind === "ui_only")
-      ) {
-        decision.needsBrainstorm = true;
-        decision.needsRedTeam = true;
+      // Deterministic invariant: feature and refactor ALWAYS require brainstorm & red-team
+      // even if the user provided a detailed spec, unless the user explicitly clicked Override.
+      // For `ui_only`, honor Micro-Critic #1's explicit approval on small 1-file styling tweaks
+      // (protected by the 2nd-file scope-drift backstop); fail safe on judge outage or substantial redesigns when critic is off.
+      if (!userExplicitOverride) {
+        if (decision.kind === "feature" || decision.kind === "refactor") {
+          decision.needsBrainstorm = true;
+          decision.needsRedTeam = true;
+        } else if (decision.kind === "ui_only") {
+          const judgeExplicitlyApproved = judge.invoked && judge.approved && !judge.fallback;
+          const looksSubstantialUi =
+            effectivePrompt.trim().length > 140 ||
+            /\b(?:redesign|overhaul|new\s+(?:page|view|screen|modal|popup|dialog|component|dashboard|tab|panel|layout)|multi-?page|from\s+scratch|responsive\s+layout)\b/i.test(
+              effectivePrompt,
+            );
+          if (
+            !judgeExplicitlyApproved &&
+            (judge.fallback || (judgeConfig.criticMode === "off" && looksSubstantialUi))
+          ) {
+            decision.needsBrainstorm = true;
+            decision.needsRedTeam = true;
+          }
+        }
       }
 
       const applied = gate.applyTriageDecision(decision, {
+        action: params.action === "re_triage" ? "re_triage" : "triage",
         judgeModel: judge.modelUsed,
         judgeReason: judge.reason,
       });
@@ -3002,6 +3139,10 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       const lines: string[] = [
         `Triage accepted (${decision.kind}${judge.modelUsed ? ` · judged by ${judge.modelUsed}` : ""}).`,
       ];
+      if (abandonedPriorCodeWarning) {
+        abandonedPriorCodeWarning = false;
+        lines.push("- Note: Prior task was abandoned mid-way with edits in the working tree — run `git status` before editing so unrelated leftover edits don't mix into this task.");
+      }
       if (repoProfile.hasGraphify) {
         lines.push("- Graphify active: read `graphify-out/GRAPH_REPORT.md` before broad grepping, and run `graphify update .` after code edits.");
       }
@@ -3112,6 +3253,8 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       const choices = allowCustom ? [...rawOptions, CUSTOM_LABEL] : rawOptions;
       const picked = await ctx.ui.select(question, choices);
       if (picked === undefined || picked === null) {
+        // User dismissed ask_user (e.g. Escape to redirect in chat) -> arm interrupt transition check
+        lastTurnAborted = true;
         return {
           content: [{ type: "text", text: "User dismissed the question without selecting an option." }],
           details: { dismissed: true },
@@ -3193,6 +3336,21 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
 
   // Two-stage Design & Plan approval + unified Exit Readiness Recovery menu at turn boundaries
   pi.on("agent_end", async (event, ctx) => {
+    const msgs = Array.isArray((event as any)?.messages) ? (event as any).messages : [];
+    let lastAssistant: any = null;
+    for (let i = msgs.length - 1; i >= 0; i -= 1) {
+      if (msgs[i]?.role === "assistant") {
+        lastAssistant = msgs[i];
+        break;
+      }
+    }
+    const stopReason = String(lastAssistant?.stopReason || "");
+    if (stopReason === "aborted" || stopReason === "error") {
+      // Remember that the turn was interrupted/aborted so the next user message can smoothly steer or pivot!
+      lastTurnAborted = true;
+      return;
+    }
+
     if (!ctx?.hasUI || typeof ctx?.ui?.select !== "function") return;
     if (gate.state.trivialBypass) return;
 
@@ -3201,16 +3359,6 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     if (gate.state.planApproved && gate.state.codeEdited) {
       const readiness = gate.evaluateExitReadiness({ chromeAvailable: hasChromeToolsInstalled() });
       if (!readiness.ready) {
-        const msgs = Array.isArray((event as any)?.messages) ? (event as any).messages : [];
-        let lastAssistant: any = null;
-        for (let i = msgs.length - 1; i >= 0; i -= 1) {
-          if (msgs[i]?.role === "assistant") {
-            lastAssistant = msgs[i];
-            break;
-          }
-        }
-        const stopReason = String(lastAssistant?.stopReason || "");
-        if (stopReason === "aborted" || stopReason === "error") return;
         const assistantTail = extractText(lastAssistant?.content).trim();
         if (!assistantTail) return;
 
@@ -3223,13 +3371,6 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           missingGaps: readiness.gaps.map((g) => g.label),
         });
         if (exitVerdict.intent !== "claiming_done") return;
-
-        gate.state.lastExitPromptSignature = sig;
-        gate.state.completionPrompted = true;
-        if (readiness.gaps.some((g) => g.kind === "red_team_rerun")) {
-          gate.state.redTeamRerunPrompted = true;
-        }
-        persistAndSync(ctx);
 
         const primary = readiness.gaps[0];
         const fixActionByKind: Record<ReadinessGapKind, { opt: string; editorText: string; notice: string }> = {
@@ -3272,7 +3413,18 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           `Exit readiness incomplete (${summary}) — What next?`,
           [fixAction.opt, acceptOpt, ignoreOpt],
         );
+        if (picked === undefined || picked === null) {
+          // User dismissed menu with Escape (e.g. to redirect in chat) — do NOT latch signature!
+          lastTurnAborted = true;
+          return;
+        }
+        gate.state.lastExitPromptSignature = sig;
+        gate.state.completionPrompted = true;
+        if (readiness.gaps.some((g) => g.kind === "red_team_rerun")) {
+          gate.state.redTeamRerunPrompted = true;
+        }
         if (picked === fixAction.opt) {
+          persistAndSync(ctx);
           ctx.ui.setEditorText?.(fixAction.editorText);
           ctx.ui.notify?.(fixAction.notice, "info");
         } else if (picked === acceptOpt) {
@@ -3291,6 +3443,8 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           gate.syncDerivedPhases();
           persistAndSync(ctx);
           ctx.ui.notify?.("Accepted current state — workflow marked complete.", "info");
+        } else {
+          persistAndSync(ctx);
         }
       }
       return;
@@ -3300,9 +3454,6 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
 
     // Stage 2: Implementation plan saved -> ask Micro-Critic #3 which execution strategy fits THIS plan!
     if (gate.state.artifacts.plan && !gate.state.planPrompted) {
-      gate.state.planPrompted = true;
-      persistAndSync(ctx);
-
       const { summary, taskCount } = summarizePlanFile(cwd, gate.state.artifacts.plan);
       const strategy = await judgeExecutionStrategy(ctx, judgeConfig, {
         planPath: gate.state.artifacts.plan,
@@ -3331,6 +3482,12 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         `Plan saved (${gate.state.artifacts.plan}) — How should we execute?`,
         orderedOpts,
       );
+      if (picked === undefined || picked === null) {
+        // User pressed Escape to redirect in chat — do NOT permanently latch planPrompted!
+        lastTurnAborted = true;
+        return;
+      }
+      gate.state.planPrompted = true;
       if (picked === subagentOpt) {
         gate.state.brainstormApproved = true;
         gate.state.planApproved = true;
@@ -3346,6 +3503,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         ctx.ui.setEditorText?.("/skill:executing-plans");
         ctx.ui.notify?.("Plan approved! Press Enter to execute the plan in this session.", "info");
       } else if (picked === reviseOpt) {
+        persistAndSync(ctx);
         ctx.ui.notify?.("Code edits remain locked while you revise the plan.", "info");
       }
       return;
@@ -3353,8 +3511,6 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
 
     // Stage 1: Design doc saved -> ask whether to write implementation plan, revise, or skip to coding
     if (gate.state.artifacts.brainstorm && !gate.state.artifacts.plan && !gate.state.designPrompted) {
-      gate.state.designPrompted = true;
-      persistAndSync(ctx);
       const planOpt = "Write implementation plan (/skill:writing-plans) (Recommended)";
       const reviseOpt = "Revise design first";
       const skipOpt = "Skip plan & start coding now";
@@ -3362,6 +3518,11 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         `Design saved (${gate.state.artifacts.brainstorm}) — What next?`,
         [planOpt, reviseOpt, skipOpt],
       );
+      if (picked === undefined || picked === null) {
+        lastTurnAborted = true;
+        return;
+      }
+      gate.state.designPrompted = true;
       if (picked === planOpt) {
         gate.state.brainstormApproved = true;
         gate.advanceForward("plan", false);
@@ -3375,6 +3536,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         persistAndSync(ctx);
         ctx.ui.notify?.("Plan skipped — code edits unlocked.", "info");
       } else if (picked === reviseOpt) {
+        persistAndSync(ctx);
         ctx.ui.notify?.("Staying in brainstorming — tell Pi what to adjust.", "info");
       }
     }
@@ -3734,8 +3896,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
   pi.registerCommand("workflow-reset", {
     description: "Reset workflow-gate phase & triage state for a new task",
     handler: async (_args, ctx) => {
-      gate.reset();
-      persistAndSync(ctx);
+      startNewTask("", ctx);
       ctx?.ui?.notify?.("Workflow gate reset.", "info");
     },
   });
