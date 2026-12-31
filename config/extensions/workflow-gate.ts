@@ -511,9 +511,11 @@ function isProtectedWorkflowGatePath(rawPath: string, cwd: string, allowExternal
       path.join(agentDir, "workflow-gate.json"),
       path.join(agentDir, "workflow-gate"),
       path.join(agentDir, "hashline-edit.json"),
+      path.join(agentDir, "worktree-helper.json"),
       path.join(agentDir, "pi-stack"),
       path.join(agentDir, "extensions", "workflow-gate.ts"),
       path.join(agentDir, "extensions", "hashline-edit.ts"),
+      path.join(agentDir, "extensions", "worktree-helper.ts"),
       path.join(agentDir, "extensions", "lib"),
     );
   }
@@ -526,19 +528,19 @@ function isBashTamperingWorkflowGate(command: string): boolean {
   const agentDir = getAgentDir();
   const escapedAgentDir = agentDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const agentDirPrefix = `(?:~\\/\\.pi\\/agent|${escapedAgentDir}|\\$HOME\\/\\.pi\\/agent|\\$\\{HOME\\}\\/\\.pi\\/agent)`;
-  // Direct reference to workflow-gate.json or hashline-edit.json anywhere
-  if (/\b(?:workflow-gate|hashline-edit)\.json\b/i.test(raw)) return true;
+  // Direct reference to protected pi-stack config json files anywhere
+  if (/\b(?:workflow-gate|hashline-edit|worktree-helper)\.json\b/i.test(raw)) return true;
   // Direct path into agentDir's workflow-gate state/config/extensions/pi-stack contract (excluding external /plans/*.md)
   const sensitivePathRe = new RegExp(
-    `${agentDirPrefix}\\/(?:workflow-gate(?:\\.json)?(?=$|[\\s;|&'"\\)])|workflow-gate\\/(?!.*\\/plans\\/[^\\s;|&]+\\.md\\b)|hashline-edit\\.json|pi-stack(?=$|[\\s;|&'"\\)\\/])|extensions\\/(?:workflow-gate\\.ts|hashline-edit\\.ts|lib\\b))`,
+    `${agentDirPrefix}\\/(?:workflow-gate(?:\\.json)?(?=$|[\\s;|&'"\\)])|workflow-gate\\/(?!.*\\/plans\\/[^\\s;|&]+\\.md\\b)|(?:hashline-edit|worktree-helper)\\.json|pi-stack(?=$|[\\s;|&'"\\)\\/])|extensions\\/(?:workflow-gate\\.ts|hashline-edit\\.ts|worktree-helper\\.ts|lib\\b))`,
     "i",
   );
   if (sensitivePathRe.test(raw)) return true;
-  // Chained cd into agentDir followed by touching workflow-gate, hashline-edit, pi-stack, or extensions/workflow-gate.ts
+  // Chained cd into agentDir followed by touching workflow-gate, configs, pi-stack, or extensions
   const cdAgentRe = new RegExp(`\\bcd\\s+['"]?${agentDirPrefix}\\b`, "i");
   if (
     cdAgentRe.test(raw) &&
-    /(?:workflow-gate(?!\/[^\s;|&]*\/plans\/[^\s;|&]+\.md\b)|hashline-edit\.json|pi-stack\b|extensions\/(?:workflow-gate\.ts|hashline-edit\.ts|lib\b))/i.test(
+    /(?:workflow-gate(?!\/[^\s;|&]*\/plans\/[^\s;|&]+\.md\b)|(?:hashline-edit|worktree-helper)\.json|pi-stack\b|extensions\/(?:workflow-gate\.ts|hashline-edit\.ts|worktree-helper\.ts|lib\b))/i.test(
       raw,
     )
   ) {
@@ -2675,6 +2677,11 @@ export class WorkflowGate {
         }
       }
       return null;
+    }
+
+    if (toolName === "git_worktree" && String(input.action ?? "").trim().toLowerCase() === "merge") {
+      if (this.state.trivialBypass) return null;
+      return this.checkGitOrIntegrationCommand("git merge worktree", cwd, opts);
     }
 
     if (toolName === "write" || toolName === "edit" || toolName === "hashline_edit") {

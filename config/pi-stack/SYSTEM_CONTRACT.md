@@ -34,7 +34,7 @@ Before writing design/plan docs, initializing `plan_tracker`, asking brainstormi
 
 ## 5. Stack Runtime Notes
 - `workflow-gate.ts` stores session state, learned repo profiles, and external plans outside project repos under `~/.pi/agent/workflow-gate/<repo-hash>/` (keyed by git common-dir so worktrees share profiles and `git status` stays clean).
-- Commands: `/workflow-status`, `/workflow-next`, `/workflow-reset`, `/workflow-bypass`, `/workflow-critic [shortcuts-only|always|off|status|model <id>]`, `/workflow-profile [show|clear]`, `/hashline [on|off|status]`.
+- Commands: `/workflow-status`, `/workflow-next`, `/workflow-reset`, `/workflow-bypass`, `/workflow-critic [shortcuts-only|always|off|status|model <id>]`, `/workflow-profile [show|clear]`, `/hashline [on|off|status]`, `/worktree [on|off|status]`.
 - `plan_tracker` tracks tasks (requires `index` on `update`), not workflow phases.
 - User agent files in `~/.pi/agent/agents/` omit `model:` by default so children inherit `defaultModel` (pin `model:` on a role if desired — `./install.sh --upgrade` preserves it).
 - OpenRouter `:floor` / `:nitro` variants: Pi parses `provider/model:<suffix>` as a thinking level; register `:floor`/`:nitro` explicitly in `~/.pi/agent/models.json` with `compat` copied from `models-store.json`.
