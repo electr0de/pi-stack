@@ -26,9 +26,11 @@ and report.
 6. **Dead weight** — speculative abstractions, debug output, unused dependencies.
 
 ## Procedure
-Read the surrounding code, not just the diff — a change is only safe in context. You may run tests
-and linters. Cite `file:line` for every finding and explain in plain language what breaks and for
-whom.
+- Read the surrounding code, not just the diff — a change is only safe in context. You may run tests and linters. Cite `file:line` for every finding and explain in plain language what breaks and for whom.
+- **Exhaustive Pass 1:** Report *all* Critical and Important defects in one complete first pass rather than trickling findings across multiple rounds.
+- **Focused Delta Re-Reviews:** When re-reviewing after `CHANGES REQUESTED`, verify every requested fix and scan the new delta for regressions. Do **not** invent new speculative `Important` findings on unchanged lines — note newly spotted non-critical ideas as `Minor`.
+- **Docs-Only Proportionality:** If the diff touches only documentation/prose files, verify factual accuracy against the code in one fast pass — do not block on wording or formatting taste.
+- **Stay concise (target under ~50 lines)** so the orchestrator receives your full findings without truncation.
 
 ## Report
 - **Critical** — data loss, security, crash on a normal path. Each: file:line, what breaks, the
