@@ -19,9 +19,12 @@ import {
   type RepoProfile,
 } from "./lib/repo-profile.ts";
 import {
+  escalateAssetNeed,
+  escalateWorkflowTier,
   extractRepoContract,
   getDirectOpenRouterKey,
   hasRedirectOrPivotCue,
+  inferWorkflowTier,
   isShortContinuationReply,
   judgeAmbiguousTestOutput,
   judgeCustomTestCommand,
@@ -38,10 +41,14 @@ import {
   saveJudgeConfig,
   resolveCriticCandidates,
   type ApprovalIntent,
+  type AssetNeed,
   type CriticMode,
   type DecisionJudgeConfig,
+  type TaskDomain,
   type TriageDecisionInput,
+  type WorkflowTier,
 } from "./lib/decision-judge.ts";
+import { describeActiveImageProvider } from "./lib/creative-assets.ts";
 import {
   classifyMutationKind,
   extractSubagentExecutionTrace,
@@ -93,6 +100,7 @@ export interface WorkflowGateState {
   tddTrace: TddTraceEvent[];
   lastAuditedDirectTraceLen?: number;
   pendingTddRemediation?: PendingTddRemediation;
+  workflowTier?: WorkflowTier;
   executionMode?: "subagent" | "direct";
   pendingPhaseBriefing?: string;
   skillGateOverride?: boolean;
@@ -361,9 +369,18 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
     if (typeof t.kind === "string" && typeof t.needsBrainstorm === "boolean") {
       base.triage = {
         kind: t.kind as TaskKind,
+        ...(t.workflowTier === "trivial" || t.workflowTier === "compact" || t.workflowTier === "full"
+          ? { workflowTier: t.workflowTier }
+          : {}),
         needsBrainstorm: Boolean(t.needsBrainstorm),
         needsBrowserVerify: Boolean(t.needsBrowserVerify),
         needsRedTeam: Boolean(t.needsRedTeam),
+        ...(t.needsAssets === "none" || t.needsAssets === "2d" || t.needsAssets === "3d" || t.needsAssets === "2d+3d"
+          ? { needsAssets: t.needsAssets }
+          : {}),
+        ...(t.domain === "general" || t.domain === "web_ui" || t.domain === "game_2d" || t.domain === "game_3d"
+          ? { domain: t.domain }
+          : {}),
         skillsToLoad: Array.isArray(t.skillsToLoad) ? t.skillsToLoad.filter((x): x is string => typeof x === "string") : [],
         testCommand: typeof t.testCommand === "string" ? t.testCommand : null,
         verifyMethod: (t.verifyMethod as any) || "tests",
@@ -477,6 +494,9 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
   if (typeof obj.lastExitPromptSignature === "string" && obj.lastExitPromptSignature.trim()) {
     base.lastExitPromptSignature = obj.lastExitPromptSignature.slice(0, 160);
   }
+  if (obj.workflowTier === "trivial" || obj.workflowTier === "compact" || obj.workflowTier === "full") {
+    base.workflowTier = obj.workflowTier;
+  }
   if (obj.executionMode === "subagent" || obj.executionMode === "direct") {
     base.executionMode = obj.executionMode;
   }
@@ -588,10 +608,12 @@ function isProtectedWorkflowGatePath(rawPath: string, cwd: string, allowExternal
       path.join(agentDir, "workflow-gate"),
       path.join(agentDir, "hashline-edit.json"),
       path.join(agentDir, "worktree-helper.json"),
+      path.join(agentDir, "creative-assets.json"),
       path.join(agentDir, "pi-stack"),
       path.join(agentDir, "extensions", "workflow-gate.ts"),
       path.join(agentDir, "extensions", "hashline-edit.ts"),
       path.join(agentDir, "extensions", "worktree-helper.ts"),
+      path.join(agentDir, "extensions", "creative-assets.ts"),
       path.join(agentDir, "extensions", "lib"),
     );
   }
@@ -605,10 +627,10 @@ function isBashTamperingWorkflowGate(command: string): boolean {
   const escapedAgentDir = agentDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const agentDirPrefix = `(?:~\\/\\.pi\\/agent|${escapedAgentDir}|\\$HOME\\/\\.pi\\/agent|\\$\\{HOME\\}\\/\\.pi\\/agent)`;
   // Direct reference to protected pi-stack config json files anywhere
-  if (/\b(?:workflow-gate|hashline-edit|worktree-helper)\.json\b/i.test(raw)) return true;
+  if (/\b(?:workflow-gate|hashline-edit|worktree-helper|creative-assets)\.json\b/i.test(raw)) return true;
   // Direct path into agentDir's workflow-gate state/config/extensions/pi-stack contract (excluding external /plans/*.md)
   const sensitivePathRe = new RegExp(
-    `${agentDirPrefix}\\/(?:workflow-gate(?:\\.json)?(?=$|[\\s;|&'"\\)])|workflow-gate\\/(?!.*\\/plans\\/[^\\s;|&]+\\.md\\b)|(?:hashline-edit|worktree-helper)\\.json|pi-stack(?=$|[\\s;|&'"\\)\\/])|extensions\\/(?:workflow-gate\\.ts|hashline-edit\\.ts|worktree-helper\\.ts|lib\\b))`,
+    `${agentDirPrefix}\\/(?:workflow-gate(?:\\.json)?(?=$|[\\s;|&'"\\)])|workflow-gate\\/(?!.*\\/plans\\/[^\\s;|&]+\\.md\\b)|(?:hashline-edit|worktree-helper|creative-assets)\\.json|pi-stack(?=$|[\\s;|&'"\\)\\/])|extensions\\/(?:workflow-gate\\.ts|hashline-edit\\.ts|worktree-helper\\.ts|creative-assets\\.ts|lib\\b))`,
     "i",
   );
   if (sensitivePathRe.test(raw)) return true;
@@ -616,7 +638,7 @@ function isBashTamperingWorkflowGate(command: string): boolean {
   const cdAgentRe = new RegExp(`\\bcd\\s+['"]?${agentDirPrefix}\\b`, "i");
   if (
     cdAgentRe.test(raw) &&
-    /(?:workflow-gate(?!\/[^\s;|&]*\/plans\/[^\s;|&]+\.md\b)|(?:hashline-edit|worktree-helper)\.json|pi-stack\b|extensions\/(?:workflow-gate\.ts|hashline-edit\.ts|worktree-helper\.ts|lib\b))/i.test(
+    /(?:workflow-gate(?!\/[^\s;|&]*\/plans\/[^\s;|&]+\.md\b)|(?:hashline-edit|worktree-helper|creative-assets)\.json|pi-stack\b|extensions\/(?:workflow-gate\.ts|hashline-edit\.ts|worktree-helper\.ts|creative-assets\.ts|lib\b))/i.test(
       raw,
     )
   ) {
@@ -1593,8 +1615,11 @@ export class WorkflowGate {
     // 3. Task-triggered installed skills
     const t = this.state.triage;
     if (t) {
-      if ((t.needsBrowserVerify || this.state.uiEdited) && t.kind !== "trivial_fix") {
+      if ((t.needsBrowserVerify || this.state.uiEdited) && t.kind !== "trivial_fix" && t.kind !== "ideation" && t.kind !== "research") {
         addIfInstalled("impeccable", "UI design & quality skill");
+      }
+      if ((t.domain === "game_2d" || t.domain === "game_3d") && t.kind !== "ideation" && t.kind !== "research") {
+        addIfInstalled("game-craft", "2D/3D game engineering craft skill");
       }
       if (t.needsBrainstorm) {
         addIfInstalled("brainstorming", "brainstorming workflow");
@@ -1686,6 +1711,8 @@ export class WorkflowGate {
     }
 
     const escalatedToBrainstorm = effective.needsBrainstorm && !prev?.needsBrainstorm;
+    const resolvedTier = inferWorkflowTier(effective);
+    effective.workflowTier = resolvedTier;
 
     this.state.triage = {
       ...effective,
@@ -1693,6 +1720,7 @@ export class WorkflowGate {
       judgeModel: meta?.judgeModel,
       judgeReason: meta?.judgeReason,
     };
+    this.state.workflowTier = resolvedTier;
 
     if (effective.needsBrainstorm) {
       // Strict Re-Lock Invariant: escalating needsBrainstorm false -> true (including mid-task re_triage!)
@@ -1710,10 +1738,13 @@ export class WorkflowGate {
     } else if (!this.isAwaitingApproval()) {
       this.state.brainstormApproved = true;
       this.state.planApproved = true;
-      if (meta?.multiFileApproved) {
+      if (meta?.multiFileApproved || resolvedTier === "compact") {
         this.state.multiFileApproved = true;
       }
-      if (effective.kind === "bugfix") {
+      if (resolvedTier === "compact") {
+        this.state.executionMode = "direct";
+        this.advanceForward("execute", false);
+      } else if (effective.kind === "bugfix") {
         this.advanceForward("brainstorm", true);
       } else if (
         effective.kind === "trivial_fix" ||
@@ -1949,7 +1980,8 @@ export class WorkflowGate {
     if (
       this.state.trivialBypass ||
       !this.state.codeEdited ||
-      this.state.triage?.kind === "research"
+      this.state.triage?.kind === "research" ||
+      this.state.triage?.kind === "ideation"
     ) {
       return { ready: true, readyForCommit: true, gaps: [] };
     }
@@ -2886,12 +2918,14 @@ export class WorkflowGate {
         const cfgFiles = [
           resolveRealPathSafe(path.join(getAgentDir(), "workflow-gate.json"), cwd),
           resolveRealPathSafe(path.join(os.homedir(), ".pi", "agent", "workflow-gate.json"), cwd),
+          resolveRealPathSafe(path.join(getAgentDir(), "creative-assets.json"), cwd),
+          resolveRealPathSafe(path.join(os.homedir(), ".pi", "agent", "creative-assets.json"), cwd),
         ];
         if (cfgFiles.includes(realTarget)) {
           return {
             gate: "tamper",
             reason:
-              "⚠️ WORKFLOW GATE [PROTECTED CONFIG]: Reading ~/.pi/agent/workflow-gate.json is blocked because it may store a standalone OpenRouter API key. Use /workflow-critic status instead.",
+              "⚠️ WORKFLOW GATE [PROTECTED CONFIG]: Reading ~/.pi/agent/workflow-gate.json or creative-assets.json is blocked because they may store API keys. Use /workflow-critic status or /creative-assets status instead.",
           };
         }
       }
@@ -2966,10 +3000,12 @@ export class WorkflowGate {
         };
       }
 
-      // Block editing code files when triaged as research or none_docs (forces honest re_triage!)
+      // Block editing code files when triaged as research, ideation, or none_docs (forces honest re_triage!)
       if (
         isCodeFile(rel) &&
-        (this.state.triage?.kind === "research" || this.state.triage?.verifyMethod === "none_docs")
+        (this.state.triage?.kind === "research" ||
+          this.state.triage?.kind === "ideation" ||
+          this.state.triage?.verifyMethod === "none_docs")
       ) {
         return {
           gate: "scope_drift",
@@ -3323,7 +3359,12 @@ export class WorkflowGate {
         this.state.needsRedTeamRerun = true;
         this.state.redTeamRerunPrompted = false;
         this.state.redTeamBlocks = (this.state.redTeamBlocks || 0) + 1;
-        if (this.state.redTeamBlocks >= 2 || this.state.redTeamRuns >= 3) {
+        const isCompact = this.state.workflowTier === "compact";
+        if (
+          (isCompact && (this.state.redTeamBlocks >= 2 || this.state.redTeamRuns >= 2)) ||
+          this.state.redTeamBlocks >= 2 ||
+          this.state.redTeamRuns >= 3
+        ) {
           this.state.redTeamCircuitBroken = true;
         }
       }
@@ -3730,8 +3771,36 @@ function activateChromeToolsOnce(pi: ExtensionAPI, ctx: any): { activated: boole
   if (toAdd.length > 0) {
     pi.setActiveTools([...active, ...toAdd]);
   }
-  ctx?.ui?.setStatus?.("browser-tools", `browser: active (${chromeTools.length} tools, cache-pinned)`);
+  ctx?.ui?.setStatus?.("browser-tools", "chrome: on");
   return { activated: toAdd.length > 0, total: chromeTools.length };
+}
+
+function activateCreativeToolsOnce(
+  pi: ExtensionAPI,
+  ctx: any,
+  need: AssetNeed,
+): { activated: boolean; tools: string[]; providerLabel: string } {
+  if (need === "none") return { activated: false, tools: [], providerLabel: "" };
+  const wanted = new Set<string>();
+  if (need === "2d" || need === "2d+3d") wanted.add("generate_image");
+  if (need === "3d" || need === "2d+3d") wanted.add("generate_3d_asset");
+  const available = pi
+    .getAllTools()
+    .map((t) => t.name)
+    .filter((n) => wanted.has(n));
+  if (available.length === 0) return { activated: false, tools: [], providerLabel: "" };
+  const active = pi.getActiveTools();
+  const activeSet = new Set(active);
+  const toAdd = available.filter((t) => !activeSet.has(t));
+  if (toAdd.length > 0) {
+    pi.setActiveTools([...active, ...toAdd]);
+  }
+  const prov = describeActiveImageProvider();
+  ctx?.ui?.setStatus?.("creative-assets", prov.shortPill);
+  if (toAdd.length > 0) {
+    ctx?.ui?.notify?.(`Creative tools active (${available.join(", ")}) — image provider: ${prov.label}`, "info");
+  }
+  return { activated: toAdd.length > 0, tools: available, providerLabel: prov.label };
 }
 
 function readSnippet(cwd: string, relPath: string, maxLines = 25): string {
@@ -3821,6 +3890,7 @@ export function buildPhaseBriefing(
     currentBranch?: string | null;
     chromeAvailable?: boolean;
     chromeInfo?: string;
+    creativeInfo?: string;
     abandonedPriorCodeWarning?: boolean;
   },
 ): string {
@@ -3869,6 +3939,7 @@ export function buildPhaseBriefing(
       );
     }
     if (opts.chromeInfo) lines.push(`- ${opts.chromeInfo}`);
+    if (opts.creativeInfo) lines.push(`- ${opts.creativeInfo}`);
     return lines.join("\n");
   }
 
@@ -3894,8 +3965,17 @@ export function buildPhaseBriefing(
   }
 
   if (phase === "execute") {
-    const modeLabel = state.executionMode ? ` (${state.executionMode} mode)` : "";
-    lines.push(`ℹ️ WORKFLOW PHASE [EXECUTE${modeLabel}]: Implement planned changes with honest per-task TDD & verification.`);
+    const isCompact = state.workflowTier === "compact" && !t?.needsBrainstorm;
+    const modeLabel = isCompact
+      ? " (compact · direct mode)"
+      : state.executionMode
+        ? ` (${state.executionMode} mode)`
+        : "";
+    lines.push(
+      isCompact
+        ? `ℹ️ WORKFLOW PHASE [EXECUTE${modeLabel}]: Small well-scoped task — run a tight direct mini-workflow (no subagent churn).`
+        : `ℹ️ WORKFLOW PHASE [EXECUTE${modeLabel}]: Implement planned changes with honest per-task TDD & verification.`,
+    );
     if (opts.abandonedPriorCodeWarning) {
       lines.push("- Prior task left edits in the working tree — run `git status` first so unrelated edits do not mix.");
     }
@@ -3912,6 +3992,10 @@ export function buildPhaseBriefing(
     if ((t?.needsBrowserVerify || state.uiEdited) && t?.kind !== "trivial_fix") {
       const imp = formatSkillIfUnread("impeccable");
       if (imp && !preSkills.includes(imp)) preSkills.push(imp);
+    }
+    if (t?.domain === "game_2d" || t?.domain === "game_3d") {
+      const gc = formatSkillIfUnread("game-craft");
+      if (gc && !preSkills.includes(gc)) preSkills.push(gc);
     }
     const hasAutoTests = Boolean(
       t?.testCommand ||
@@ -3956,22 +4040,29 @@ export function buildPhaseBriefing(
       lines.push(`- Auto-discovered test commands: ${repoProfile.discoveredTestCommands.slice(0, 4).join(", ")}.`);
     }
     if (opts.chromeInfo) lines.push(`- ${opts.chromeInfo}`);
+    if (opts.creativeInfo) lines.push(`- ${opts.creativeInfo}`);
 
-    if (state.artifacts.plan || t?.needsBrainstorm) {
-      lines.push("- Track **implementation tasks only** in `plan_tracker` (requires `index` on `update`).");
-    }
-    if (state.executionMode === "subagent" || (!state.executionMode && state.artifacts.plan)) {
-      const projAgents =
-        repoProfile && repoProfile.projectAgents.length > 0
-          ? ` Project-local agents in \`.pi/agents/\`: ${repoProfile.projectAgents.map((a) => `\`${a.name}\``).join(", ")} (pass \`agentScope: "both"\`).`
-          : "";
+    if (isCompact) {
       lines.push(
-        `- **Subagent Lean Review Override (supersedes subagent-driven-development):** Pass full task text, exact paths, TDD expectations, and \`cwd\` to \`implementer\`. For per-task review, run **lightweight \`spec-reviewer\` ONLY** (skip redundant per-task \`code-reviewer\` loops; milestone review runs after verification). Use \`git_worktree\` + parallel subagents only for genuinely disjoint modules.${projAgents}`,
+        "- **Compact Mini-Workflow (Direct-Only):** Initialize a 2–5 item implementation checklist via `plan_tracker({ action: \"init\", tasks: [...] })`, implement each task directly in this session (do NOT spawn `implementer` or `spec-reviewer` subagents), verify each task via native `bash`, and mark tasks complete as you go.",
       );
-    } else if (repoProfile && repoProfile.projectAgents.length > 0) {
-      lines.push(
-        `- Project-local agents in \`.pi/agents/\`: ${repoProfile.projectAgents.map((a) => `\`${a.name}\``).join(", ")} (pass \`agentScope: "both"\` if invoking them).`,
-      );
+    } else {
+      if (state.artifacts.plan || t?.needsBrainstorm) {
+        lines.push("- Track **implementation tasks only** in `plan_tracker` (requires `index` on `update`).");
+      }
+      if (state.executionMode === "subagent" || (!state.executionMode && state.artifacts.plan)) {
+        const projAgents =
+          repoProfile && repoProfile.projectAgents.length > 0
+            ? ` Project-local agents in \`.pi/agents/\`: ${repoProfile.projectAgents.map((a) => `\`${a.name}\``).join(", ")} (pass \`agentScope: "both"\`).`
+            : "";
+        lines.push(
+          `- **Subagent Lean Review Override (supersedes subagent-driven-development):** Pass full task text, exact paths, TDD expectations, and \`cwd\` to \`implementer\`. For per-task review, run **lightweight \`spec-reviewer\` ONLY** (skip redundant per-task \`code-reviewer\` loops; milestone review runs after verification). Use \`git_worktree\` + parallel subagents only for genuinely disjoint modules.${projAgents}`,
+        );
+      } else if (repoProfile && repoProfile.projectAgents.length > 0) {
+        lines.push(
+          `- Project-local agents in \`.pi/agents/\`: ${repoProfile.projectAgents.map((a) => `\`${a.name}\``).join(", ")} (pass \`agentScope: "both"\` if invoking them).`,
+        );
+      }
     }
     return lines.join("\n");
   }
@@ -4041,23 +4132,41 @@ const DECISION_PARAMS: any = {
     },
     kind: {
       type: "string",
-      enum: ["trivial_fix", "bugfix", "feature", "ui_only", "research", "refactor", "chore_config"],
+      enum: ["trivial_fix", "bugfix", "feature", "ui_only", "research", "ideation", "refactor", "chore_config"],
       description: "Honest task category based on the prompt and repo.",
+    },
+    workflowTier: {
+      type: "string",
+      enum: ["trivial", "compact", "full"],
+      description:
+        "Optional explicit workflow tier: 'trivial' (1-file tweak), 'compact' (well-defined 2-4 file task: direct mini-plan + TDD + verify + bounded 1-pass red-team, no brainstorm/plan file), or 'full' (brainstorm -> plan -> execute -> verify -> review -> finish).",
     },
     needsBrainstorm: {
       type: "boolean",
       description:
-        "true for features, full UI redesigns/new screens, refactors, multi-file changes, or ambiguous specs; false for 1-file trivial fixes, 1-file CSS/palette tweaks, clear bug investigations, or pure research.",
+        "true for 'full' features, new websites/games from scratch, full UI redesigns, refactors, or ambiguous specs; false for 1-file trivial fixes, 'compact' well-scoped small tasks/bugfixes, or pure research/ideation.",
     },
     needsBrowserVerify: {
       type: "boolean",
       description:
-        "true if browser-rendered HTML/CSS/JS/Canvas UI is modified (pins Chrome tools ON once for the session); false for backend, API routes, CLI, ML, email templates, or research.",
+        "true if browser-rendered HTML/CSS/JS/Canvas/WebGL UI or web game is modified (pins Chrome tools ON once for the session); false for backend, API routes, CLI, ML, email templates, research, or ideation.",
     },
     needsRedTeam: {
       type: "boolean",
       description:
-        "true for non-trivial features, bugfixes, multi-file UI work, or refactors; false for trivial 1-file fixes, 1-file CSS/palette tweaks, chores, or pure research.",
+        "true for 'full' and 'compact' engineering tasks (features, bugfixes, multi-file UI, refactors); false for trivial 1-file fixes, chores, research, or ideation.",
+    },
+    needsAssets: {
+      type: "string",
+      enum: ["none", "2d", "3d", "2d+3d"],
+      description:
+        "Optional creative asset need (default 'none'): '2d' for custom logos, hero art, banners, posters, illustrated sprites/tilesets/textures; '3d' for 3D .glb models; '2d+3d' for both. Keep 'none' for pure code/procedural games or normal coding tasks.",
+    },
+    domain: {
+      type: "string",
+      enum: ["general", "web_ui", "game_2d", "game_3d"],
+      description:
+        "Optional domain hint (default 'general'): 'web_ui' for websites/web apps, 'game_2d' for 2D games, 'game_3d' for 3D games (loads game-craft skill on demand).",
     },
     skillsToLoad: {
       type: "array",
@@ -4310,6 +4419,10 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         if (gate.state.triage?.needsBrowserVerify && hasChromeToolsInstalled()) {
           queueMicrotask(() => activateChromeToolsOnce(pi, ctx));
         }
+        if (gate.state.triage?.needsAssets && gate.state.triage.needsAssets !== "none") {
+          const restoredAssets = gate.state.triage.needsAssets;
+          queueMicrotask(() => activateCreativeToolsOnce(pi, ctx, restoredAssets));
+        }
       } else {
         // Brand-new session (even if Pi 1.12 pre-populates model_change/thinking_level_change entries)
         // OR mismatched sessionId: ALWAYS start clean with zero stale carryover!
@@ -4370,7 +4483,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     lastAssistantTurnCompleted = false;
     const priorTaskReady =
       !gate.isAwaitingApproval() &&
-      (gate.state.codeEdited || gate.state.triage?.kind === "research") &&
+      (gate.state.codeEdited || gate.state.triage?.kind === "research" || gate.state.triage?.kind === "ideation") &&
       gate.evaluateExitReadiness({ chromeAvailable: hasChromeToolsInstalled() }).ready;
     const redirectCue = hasRedirectOrPivotCue(text);
     const completedCleanTurn = priorTurnDone && !gate.state.codeEdited && !gate.hasIncompletePlanTasks();
@@ -4514,11 +4627,27 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     ],
     parameters: DECISION_PARAMS,
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      const rawTier =
+        params.workflowTier === "trivial" || params.workflowTier === "compact" || params.workflowTier === "full"
+          ? (params.workflowTier as WorkflowTier)
+          : undefined;
+      const rawAssets =
+        params.needsAssets === "2d" || params.needsAssets === "3d" || params.needsAssets === "2d+3d"
+          ? (params.needsAssets as AssetNeed)
+          : "none";
+      const rawDomain =
+        params.domain === "web_ui" || params.domain === "game_2d" || params.domain === "game_3d"
+          ? (params.domain as TaskDomain)
+          : "general";
+
       const decision: TriageDecisionInput = {
         kind: params.kind,
+        ...(rawTier ? { workflowTier: rawTier } : {}),
         needsBrainstorm: Boolean(params.needsBrainstorm),
         needsBrowserVerify: Boolean(params.needsBrowserVerify),
         needsRedTeam: Boolean(params.needsRedTeam),
+        needsAssets: rawAssets,
+        domain: rawDomain,
         skillsToLoad: Array.isArray(params.skillsToLoad) ? params.skillsToLoad : [],
         testCommand: params.testCommand ? String(params.testCommand).trim() : null,
         verifyMethod: params.verifyMethod,
@@ -4584,6 +4713,22 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         if (ov?.needsBrainstorm) decision.needsBrainstorm = true;
         if (ov?.needsBrowserVerify) decision.needsBrowserVerify = true;
         if (ov?.needsRedTeam) decision.needsRedTeam = true;
+        if (ov?.workflowTier) {
+          const nextTier = escalateWorkflowTier(inferWorkflowTier(decision), ov.workflowTier);
+          decision.workflowTier = nextTier;
+          if (nextTier === "full") {
+            decision.needsBrainstorm = true;
+            decision.needsRedTeam = true;
+          } else if (nextTier === "compact") {
+            decision.needsRedTeam = true;
+          }
+        }
+        if (ov?.needsAssets) {
+          decision.needsAssets = escalateAssetNeed(decision.needsAssets, ov.needsAssets);
+        }
+        if (ov?.domain && (!decision.domain || decision.domain === "general")) {
+          decision.domain = ov.domain;
+        }
       };
 
       let userExplicitOverride = false;
@@ -4597,9 +4742,10 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             userExplicitOverride = true;
           } else if (judge.overrides) {
             applyMonotonicOverrides(judge.overrides);
-          } else if (decision.kind !== "research") {
+          } else if (decision.kind !== "research" && decision.kind !== "ideation") {
             decision.needsBrainstorm = true;
             decision.needsRedTeam = true;
+            decision.workflowTier = "full";
           }
         } else {
           if (judge.overrides) {
@@ -4610,7 +4756,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
               content: [
                 {
                   type: "text",
-                  text: `⚠️ WORKFLOW GATE [DECISION REJECTED by ${judge.modelUsed || "judge"}]: ${judge.reason}. Re-call workflow_decision with accurate needsBrainstorm / needsBrowserVerify / needsRedTeam / testCommand.`,
+                  text: `⚠️ WORKFLOW GATE [DECISION REJECTED by ${judge.modelUsed || "judge"}]: ${judge.reason}. Re-call workflow_decision with accurate workflowTier / needsBrainstorm / needsBrowserVerify / needsRedTeam / needsAssets / testCommand.`,
                 },
               ],
               details: { approved: false, judge },
@@ -4620,25 +4766,33 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       }
 
       // Deterministic invariants:
-      // 1. feature and refactor ALWAYS require brainstorm & red-team (unless user clicked Override).
+      // 1. feature and refactor require brainstorm & red-team UNLESS explicitly triaged as 'compact'
+      //    and approved by Micro-Critic #1 (or criticMode=off) or overridden by user.
       // 2. Scope-drift re_triage after editing >=1 source file ALWAYS escalates at least needsRedTeam=true
       //    (unless user explicitly clicked Override).
       // 3. ui_only honors Micro-Critic #1's explicit approval ONLY for genuine 1-file tweaks; fail safe on judge outage.
       let multiFileApproved = false;
       const isScopeDriftReTriage = isReTriage && gate.state.editedSourceFiles.length >= 1;
+      const judgeExplicitlyApproved = judge.invoked && judge.approved && !judge.fallback;
+      const explicitCompactAllowed =
+        decision.workflowTier === "compact" &&
+        !decision.needsBrainstorm &&
+        decision.needsRedTeam &&
+        (judgeExplicitlyApproved || judgeConfig.criticMode === "off");
       if (!userExplicitOverride) {
-        if (decision.kind === "feature" || decision.kind === "refactor") {
+        if ((decision.kind === "feature" || decision.kind === "refactor") && !explicitCompactAllowed) {
           decision.needsBrainstorm = true;
           decision.needsRedTeam = true;
-        } else if (isScopeDriftReTriage && decision.kind !== "research") {
+          decision.workflowTier = "full";
+        } else if (isScopeDriftReTriage && decision.kind !== "research" && decision.kind !== "ideation") {
           decision.needsRedTeam = true;
-          if (!decision.needsBrainstorm && judge.invoked && judge.approved && !judge.fallback) {
+          if (!decision.needsBrainstorm && judgeExplicitlyApproved) {
             multiFileApproved = true;
           } else if (!decision.needsBrainstorm && (judge.fallback || judgeConfig.criticMode === "off")) {
             decision.needsBrainstorm = true;
+            decision.workflowTier = "full";
           }
-        } else if (decision.kind === "ui_only") {
-          const judgeExplicitlyApproved = judge.invoked && judge.approved && !judge.fallback;
+        } else if (decision.kind === "ui_only" && !explicitCompactAllowed) {
           const looksSubstantialUi =
             effectivePrompt.trim().length > 140 ||
             /\b(?:redesign|overhaul|new\s+(?:page|view|screen|modal|popup|dialog|component|dashboard|tab|panel|layout)|multi-?page|from\s+scratch|responsive\s+(?:layout|table|design)|on\s+mobile|all\s+\w+\s+(?:tables?|views?|pages?))\b/i.test(
@@ -4650,6 +4804,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           ) {
             decision.needsBrainstorm = true;
             decision.needsRedTeam = true;
+            decision.workflowTier = "full";
           }
         }
       } else if (isScopeDriftReTriage) {
@@ -4670,7 +4825,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         };
       }
 
-      // Cache-Pinned Browser Tools: activate ONCE at Turn-1 triage for UI tasks (only if Chrome + display usable)
+      // Cache-Pinned Browser Tools: activate ONCE at Turn-1 triage for UI/web-game tasks (only if Chrome + display usable)
       let chromeInfo = "";
       if (decision.needsBrowserVerify) {
         if (!chromeEnv.usable) {
@@ -4683,12 +4838,24 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         }
       }
 
+      // Cache-Pinned Creative Tools: activate ONCE at Turn-1 triage ONLY when custom 2D/3D assets are needed!
+      let creativeInfo = "";
+      if (decision.needsAssets && decision.needsAssets !== "none") {
+        const { tools, providerLabel } = activateCreativeToolsOnce(pi, ctx, decision.needsAssets);
+        if (tools.length > 0) {
+          creativeInfo = `Creative asset tool(s) pinned ON (${tools.join(", ")} · image provider: ${providerLabel} — do NOT unload mid-session so prompt cache stays warm; visually verify generated assets after placing them).`;
+        }
+      }
+
       persistAndSync(ctx);
 
       // Phase-Aware Just-In-Time Briefing: emit ONLY instructions legal for the phase opening right now!
       // Downstream phases (plan, execute, verify, review, finish) are injected ONLY when each phase opens.
+      const tierTag = gate.state.workflowTier && decision.kind !== "research" && decision.kind !== "ideation"
+        ? `, tier=${gate.state.workflowTier}`
+        : "";
       const lines: string[] = [
-        `Triage accepted (${decision.kind}${judge.modelUsed ? ` · judged by ${judge.modelUsed}` : ""}).`,
+        `Triage accepted (${decision.kind}${tierTag}${judge.modelUsed ? ` · judged by ${judge.modelUsed}` : ""}).`,
       ];
       const hadAbandoned = abandonedPriorCodeWarning;
       abandonedPriorCodeWarning = false;
@@ -4698,6 +4865,10 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           lines.push("- Note: Prior task was abandoned mid-way with edits in the working tree.");
         }
         lines.push("- Research mode: read `deep-research` AND `research-bridge` skills (<location> from <available_skills>), use `web_search`/`fetch_content`, and write both `REPORT.md` and `AGENT_REFERENCE.md`. Coding gates disabled.");
+      } else if (decision.kind === "ideation") {
+        lines.push("- **Ideation mode (coding/git/TDD gates disabled):** Explore 3–5 concrete, distinct concepts using `ask_user` (one question at a time to narrow vibe/audience/mechanics) and `web_search` for references if helpful.");
+        if (creativeInfo) lines.push(`- ${creativeInfo}`);
+        lines.push("- Save the chosen concept brief to `docs/concepts/<date>-<slug>.md` (if in a repo) or present cleanly in chat. When the user says to build one, call `workflow_decision({ action: \"re_triage\", ... })` to enter `compact` or `full` execution.");
       } else {
         const openingPhase: Phase = decision.needsBrainstorm ? "brainstorm" : "execute";
         lines.push(
@@ -4708,6 +4879,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             currentBranch: getCurrentGitBranch(cwd),
             chromeAvailable: hasChromeToolsInstalled(),
             chromeInfo,
+            creativeInfo,
             abandonedPriorCodeWarning: hadAbandoned,
           }),
         );

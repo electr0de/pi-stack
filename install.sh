@@ -841,6 +841,7 @@ backup_item "$PI_AGENT_DIR/settings.json" "pi/settings.json"
 backup_item "$PI_AGENT_DIR/workflow-gate.json" "pi/workflow-gate.json"
 backup_item "$PI_AGENT_DIR/hashline-edit.json" "pi/hashline-edit.json"
 backup_item "$PI_AGENT_DIR/worktree-helper.json" "pi/worktree-helper.json"
+backup_item "$PI_AGENT_DIR/creative-assets.json" "pi/creative-assets.json"
 backup_item "$WEB_SEARCH_CFG" "pi/web-search.json"
 printf '%s\n' "$WEB_SEARCH_CFG" > "$RUN_BACKUP_DIR/web-search-cfg-path.txt"
 backup_item "$PI_AGENT_DIR/SYSTEM.md" "pi/SYSTEM.md"
@@ -930,11 +931,14 @@ if [ "$PRIOR_STATUS" = "failed" ] || [ "$PRIOR_STATUS" = "in_progress" ] || [ "$
     "$PI_AGENT_DIR/extensions/workflow-gate.ts" \
     "$PI_AGENT_DIR/extensions/hashline-edit.ts" \
     "$PI_AGENT_DIR/extensions/worktree-helper.ts" \
+    "$PI_AGENT_DIR/extensions/creative-assets.ts" \
     "$PI_AGENT_DIR/extensions/lib" \
     "$PI_AGENT_DIR/workflow-gate.json" \
     "$PI_AGENT_DIR/hashline-edit.json" \
     "$PI_AGENT_DIR/worktree-helper.json" \
+    "$PI_AGENT_DIR/creative-assets.json" \
     "$PI_AGENT_DIR/skills/research-bridge" \
+    "$PI_AGENT_DIR/skills/game-craft" \
     "$PI_AGENT_DIR/agents" \
     "$PONYTAIL_CFG" \
     "$STATE_FILE"; do
@@ -1430,7 +1434,7 @@ printf '%s\n' "${PODMAN_COMPOSE_INSTALLER:-$PODMAN_COMPOSE_PREV}" > "$RUN_BACKUP
 CURRENT_STEP="install-configs"
 info "Installing pi-stack contract, extensions, skills, and subagents..."
 
-mkdir -p "$PI_AGENT_DIR/pi-stack" "$PI_AGENT_DIR/extensions/lib" "$PI_AGENT_DIR/skills/research-bridge" "$PI_AGENT_DIR/agents" "$(dirname "$PONYTAIL_CFG")"
+mkdir -p "$PI_AGENT_DIR/pi-stack" "$PI_AGENT_DIR/extensions/lib" "$PI_AGENT_DIR/skills/research-bridge" "$PI_AGENT_DIR/skills/game-craft" "$PI_AGENT_DIR/agents" "$(dirname "$PONYTAIL_CFG")"
 
 if [ "$UPGRADE_MODE" -eq 0 ]; then
   # Fresh install: guarantee a clean prompt environment (originals are safely in backup!)
@@ -1503,15 +1507,36 @@ cp "$CONFIG_DIR/extensions/lazy-browser-tools.ts" "$PI_AGENT_DIR/extensions/lazy
 cp "$CONFIG_DIR/extensions/workflow-gate.ts" "$PI_AGENT_DIR/extensions/workflow-gate.ts"
 cp "$CONFIG_DIR/extensions/hashline-edit.ts" "$PI_AGENT_DIR/extensions/hashline-edit.ts"
 cp "$CONFIG_DIR/extensions/worktree-helper.ts" "$PI_AGENT_DIR/extensions/worktree-helper.ts"
+cp "$CONFIG_DIR/extensions/creative-assets.ts" "$PI_AGENT_DIR/extensions/creative-assets.ts"
 cp "$CONFIG_DIR/extensions/lib/"*.ts "$PI_AGENT_DIR/extensions/lib/"
 cp "$CONFIG_DIR/skills/research-bridge/SKILL.md" "$PI_AGENT_DIR/skills/research-bridge/SKILL.md"
+cp "$CONFIG_DIR/skills/game-craft/SKILL.md" "$PI_AGENT_DIR/skills/game-craft/SKILL.md"
 
-# hashline-edit.json & worktree-helper.json: fresh install enables by default; --upgrade preserves user's toggle!
+# hashline-edit.json, worktree-helper.json, creative-assets.json: fresh install writes defaults; --upgrade preserves user settings!
 if [ "$UPGRADE_MODE" -eq 0 ] || [ ! -f "$PI_AGENT_DIR/hashline-edit.json" ]; then
   printf '{\n  "enabled": true\n}\n' > "$PI_AGENT_DIR/hashline-edit.json"
 fi
 if [ "$UPGRADE_MODE" -eq 0 ] || [ ! -f "$PI_AGENT_DIR/worktree-helper.json" ]; then
   printf '{\n  "enabled": true\n}\n' > "$PI_AGENT_DIR/worktree-helper.json"
+fi
+if [ "$UPGRADE_MODE" -eq 0 ] || [ ! -f "$PI_AGENT_DIR/creative-assets.json" ]; then
+  cat > "$PI_AGENT_DIR/creative-assets.json" <<'JSON'
+{
+  "enabled": true,
+  "imageProvider": "auto",
+  "agyBinary": "",
+  "agyModel": "",
+  "agyEffort": "low",
+  "agyTimeoutMs": 150000,
+  "imageModel": "google/gemini-2.5-flash-image",
+  "fallbackImageModel": "black-forest-labs/flux.2-pro",
+  "model3dProvider": "auto",
+  "maxCostPerSessionUsd": 1.0
+}
+JSON
+  chmod 600 "$PI_AGENT_DIR/creative-assets.json" 2>/dev/null || true
+else
+  chmod 600 "$PI_AGENT_DIR/creative-assets.json" 2>/dev/null || true
 fi
 
 # Subagent role files: fresh install writes clean copies; --upgrade updates role prompts

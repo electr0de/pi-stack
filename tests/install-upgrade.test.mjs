@@ -102,12 +102,23 @@ describe("install.sh clean fresh install vs user-preserving --upgrade & restore.
     assert.equal(fs.existsSync(path.join(sb.agentDir, "extensions", "lib", "hashline.ts")), true);
     assert.equal(fs.existsSync(path.join(sb.agentDir, "extensions", "worktree-helper.ts")), true);
     assert.equal(fs.existsSync(path.join(sb.agentDir, "extensions", "lib", "worktree.ts")), true);
+    assert.equal(fs.existsSync(path.join(sb.agentDir, "extensions", "creative-assets.ts")), true);
+    assert.equal(fs.existsSync(path.join(sb.agentDir, "extensions", "lib", "creative-assets.ts")), true);
+    assert.equal(fs.existsSync(path.join(sb.agentDir, "skills", "game-craft", "SKILL.md")), true);
     const freshWt = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "worktree-helper.json"), "utf8"));
     assert.equal(freshWt.enabled, true);
+    const freshCreative = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "creative-assets.json"), "utf8"));
+    assert.equal(freshCreative.enabled, true);
+    assert.equal(freshCreative.imageProvider, "auto");
 
-    // 2. User customizes global AGENTS.md, APPEND_SYSTEM.md, ponytail, red-team model, custom agent, workflow-gate.json, hashline-edit.json, worktree-helper.json, web-search.json
+    // 2. User customizes global AGENTS.md, APPEND_SYSTEM.md, ponytail, red-team model, custom agent, workflow-gate.json, hashline-edit.json, worktree-helper.json, creative-assets.json, web-search.json
     fs.writeFileSync(path.join(sb.agentDir, "hashline-edit.json"), JSON.stringify({ enabled: false }), "utf8");
     fs.writeFileSync(path.join(sb.agentDir, "worktree-helper.json"), JSON.stringify({ enabled: false }), "utf8");
+    fs.writeFileSync(
+      path.join(sb.agentDir, "creative-assets.json"),
+      JSON.stringify({ enabled: true, imageProvider: "openrouter", meshyApiKey: "test-meshy-user-key" }),
+      "utf8",
+    );
     fs.writeFileSync(path.join(sb.agentDir, "AGENTS.md"), "# My Personal Global Rules\n- Always answer concisely.\n", "utf8");
     fs.writeFileSync(path.join(sb.agentDir, "APPEND_SYSTEM.md"), "# My Extra System Note\n", "utf8");
     fs.writeFileSync(
@@ -194,11 +205,14 @@ describe("install.sh clean fresh install vs user-preserving --upgrade & restore.
     assert.equal(upgradedWg.openrouterApiKey, "sk-or-test-dummy-key");
     assert.equal(upgradedWg.customUserFlag, true);
 
-    // hashline-edit.json & worktree-helper.json preserved user's off toggle on --upgrade!
+    // hashline-edit.json, worktree-helper.json & creative-assets.json preserved user's settings on --upgrade!
     const upgradedHashline = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "hashline-edit.json"), "utf8"));
     assert.equal(upgradedHashline.enabled, false);
     const upgradedWt = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "worktree-helper.json"), "utf8"));
     assert.equal(upgradedWt.enabled, false);
+    const upgradedCreative = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "creative-assets.json"), "utf8"));
+    assert.equal(upgradedCreative.imageProvider, "openrouter");
+    assert.equal(upgradedCreative.meshyApiKey, "test-meshy-user-key");
 
     // web-search.json untouched on --upgrade --skip-web-config
     const upgradedWs = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "web-search.json"), "utf8"));
@@ -221,6 +235,7 @@ describe("install.sh clean fresh install vs user-preserving --upgrade & restore.
     assert.equal(fs.existsSync(path.join(sb.agentDir, "pi-stack")), false);
     assert.equal(fs.existsSync(path.join(sb.agentDir, "hashline-edit.json")), false);
     assert.equal(fs.existsSync(path.join(sb.agentDir, "worktree-helper.json")), false);
+    assert.equal(fs.existsSync(path.join(sb.agentDir, "creative-assets.json")), false);
   });
 
   test("--upgrade migrates unmodified legacy pi-stack AGENTS.md/APPEND_SYSTEM.md while keeping customized ones", () => {
