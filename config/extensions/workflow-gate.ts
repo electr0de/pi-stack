@@ -4005,7 +4005,7 @@ export function buildPhaseBriefing(
       } else {
         const verb = state.needsRedTeamRerun ? "Re-dispatch" : "Dispatch";
         lines.push(
-          `- ${verb} \`subagent({ agent: "red-team", task: "...", cwd: "..." })\` once against your full diff and connected callers. If it returns \`Verdict: PASS\` with only optional Medium suggestions, report them to the user rather than triggering an unrequested edit→re-review loop.`,
+          `- ${verb} \`subagent({ agent: "red-team", task: "...", cwd: "..." })\` against your full diff and connected callers. If \`Verdict: BLOCK\`, fix all \`CRITICAL\`/\`HIGH\` findings (optional \`MEDIUM\` items may be fixed if trivial or reported), re-verify, then re-dispatch \`red-team\` against the fixes. If \`Verdict: PASS\` (even with optional \`MEDIUM\` notes), report them to the user and stop — do not trigger an unrequested edit→re-review loop.`,
         );
       }
     } else {
