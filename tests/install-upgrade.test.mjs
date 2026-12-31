@@ -65,14 +65,18 @@ describe("install.sh clean fresh install vs user-preserving --upgrade & restore.
     fs.writeFileSync(ponytailCfg, JSON.stringify({ defaultMode: "lite" }), "utf8");
     fs.writeFileSync(
       path.join(sb.agentDir, "settings.json"),
-      JSON.stringify({ defaultProvider: "my-provider", defaultModel: "my-model" }),
+      JSON.stringify({
+        defaultProvider: "my-provider",
+        defaultModel: "my-model",
+        packages: ["npm:graphify-pi", "npm:my-custom-user-pkg"],
+      }),
       "utf8",
     );
 
-    // 1. Fresh install -> clean environment (old prompts backed up & removed, clean defaults written)
+    // 1. Fresh install -> clean environment (old prompts backed up & removed, clean defaults written, deprecated graphify-pi stripped)
     runScript(
       INSTALL_SH,
-      ["--yes", "--skip-packages", "--skip-skills", "--skip-graphify", "--skip-web-config"],
+      ["--yes", "--skip-packages", "--skip-skills", "--skip-web-config"],
       sb.env,
     );
 
@@ -88,6 +92,10 @@ describe("install.sh clean fresh install vs user-preserving --upgrade & restore.
     const freshSettings = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "settings.json"), "utf8"));
     assert.equal(freshSettings.defaultProvider, "my-provider");
     assert.equal(freshSettings.defaultModel, "my-model");
+    const pkgSources = freshSettings.packages.map((p) => (typeof p === "string" ? p : p?.source));
+    assert.equal(pkgSources.includes("npm:graphify-pi"), false);
+    assert.equal(pkgSources.includes("npm:my-custom-user-pkg"), true);
+    assert.equal(fs.existsSync(path.join(sb.agentDir, "extensions", "lib", "tdd-trace.ts")), true);
     const freshHashline = JSON.parse(fs.readFileSync(path.join(sb.agentDir, "hashline-edit.json"), "utf8"));
     assert.equal(freshHashline.enabled, true);
     assert.equal(fs.existsSync(path.join(sb.agentDir, "extensions", "hashline-edit.ts")), true);
@@ -111,7 +119,10 @@ describe("install.sh clean fresh install vs user-preserving --upgrade & restore.
     const rtOrig = fs.readFileSync(rtPath, "utf8");
     fs.writeFileSync(
       rtPath,
-      rtOrig.replace(/^---\n([\s\S]*?)\n---/, "---\n$1\nmodel: custom/my-strong-auditor\n---") + "\n<!-- stale body -->\n",
+      rtOrig
+        .replace(/^tools:\s*(.+)$/m, "tools: $1, my_custom_tool")
+        .replace(/^---\n([\s\S]*?)\n---/, "---\n$1\nmodel: custom/my-strong-auditor\n---") +
+        "\n<!-- stale body -->\n",
       "utf8",
     );
     fs.writeFileSync(
@@ -167,10 +178,12 @@ describe("install.sh clean fresh install vs user-preserving --upgrade & restore.
     assert.equal(upgradedPonytail.customRule, "keep-me");
     assert.equal(upgradedPonytail.quietStartup, true);
 
-    // Subagent role prompt updated (stale body gone), user's pinned model preserved, custom agent intact!
+    // Subagent role prompt updated (stale body gone), user's pinned model AND custom tools preserved, custom agent intact!
     const upgradedRt = fs.readFileSync(rtPath, "utf8");
     assert.doesNotMatch(upgradedRt, /stale body/);
     assert.match(upgradedRt, /^model:\s*custom\/my-strong-auditor$/m);
+    assert.match(upgradedRt, /^tools:.*\bctx_search\b/m);
+    assert.match(upgradedRt, /^tools:.*\bmy_custom_tool\b/m);
     assert.equal(fs.existsSync(path.join(sb.agentDir, "agents", "my-custom-helper.md")), true);
 
     // workflow-gate.json preserved all user fields including extra custom key

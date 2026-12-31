@@ -205,15 +205,7 @@ fi
 if command -v python3 >/dev/null 2>&1; then
   record_check "tools" "PASS" "Python 3" "$(python3 --version 2>/dev/null | awk '{print $2}')"
 else
-  record_check "tools" "WARN" "Python 3" "not found (needed for graphifyy & research validators)" "Install Python 3.9+"
-fi
-
-if command -v graphify >/dev/null 2>&1; then
-  record_check "tools" "PASS" "graphify CLI" "$(graphify --version 2>/dev/null || echo installed)"
-elif [ -x "$HOME/.local/bin/graphify" ]; then
-  record_check "tools" "WARN" "graphify CLI" "installed at ~/.local/bin/graphify but not in PATH" "Add ~/.local/bin to your shell PATH"
-else
-  record_check "tools" "INFO" "graphify CLI" "not installed (optional — per-repo code graphs)" "Install with: uv tool install graphifyy"
+  record_check "tools" "WARN" "Python 3" "not found (optional — needed for deep-research validators)" "Install Python 3.9+"
 fi
 
 GOOGLE_CHROME_BIN=""
@@ -329,7 +321,6 @@ if [ -f "$SETTINGS_FILE" ]; then
       "npm:pi-chrome-dev-tools",
       "npm:context-mode",
       "npm:@dietrichgebert/ponytail",
-      "npm:graphify-pi",
       "npm:pi-superpowers-plus",
       "npm:@insaidermobile-ux/pi-security-review",
     ];
@@ -340,15 +331,8 @@ if [ -f "$SETTINGS_FILE" ]; then
       out.checks.push(["FAIL", "Stack packages (config)", `missing: ${missing.join(", ")}`, "Re-run ./install.sh to install and register missing packages"]);
     }
 
-    const idxCtx = sources.indexOf("npm:context-mode");
-    const idxPony = sources.indexOf("npm:@dietrichgebert/ponytail");
-    const idxGraph = sources.indexOf("npm:graphify-pi");
-    if (idxCtx !== -1 && idxPony !== -1 && idxGraph !== -1) {
-      if (idxCtx < idxGraph && idxPony < idxGraph) {
-        out.checks.push(["PASS", "Package load order", "context-mode & ponytail load before graphify-pi", ""]);
-      } else {
-        out.checks.push(["WARN", "Package load order", "graphify-pi loads before context-mode or ponytail", "Re-run ./install.sh to fix package order in settings.json"]);
-      }
+    if (sources.includes("npm:graphify-pi")) {
+      out.checks.push(["WARN", "Deprecated package", "npm:graphify-pi is still listed in settings.json (removed from pi-stack)", "Run ./install.sh --upgrade to remove npm:graphify-pi cleanly"]);
     }
 
     const sp = pkgs.find((p) => sourceOf(p) === "npm:pi-superpowers-plus");

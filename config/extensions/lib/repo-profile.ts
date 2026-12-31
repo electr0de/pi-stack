@@ -40,7 +40,6 @@ export interface RepoProfile {
   forbidsPlanFilesInRepo: boolean;
   forbidsUnsolicitedTests: boolean;
   hasTestFiles: boolean;
-  hasGraphify: boolean;
   hasFrontendMarkers: boolean;
   hasNextOrNuxt: boolean;
   agentsNotesSummary: string;
@@ -76,7 +75,7 @@ const MAX_PROFILE_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 // Deterministic hard floor: commands that can NEVER count as verifying code edits
 // Uses (?=\s|$) instead of \b so non-word tokens like `:`, `[`, `[[`, `((` match cleanly.
 const NOOP_HEAD_RE =
-  /^(?:\S*\/)?(?:echo|printf|true|false|:|ls|ll|la|cat|pwd|head|tail|grep|egrep|fgrep|rg|ag|find|fd|wc|stat|file|which|whereis|type|date|whoami|id|uname|env|printenv|sleep|cd|mkdir|rmdir|rm|cp|mv|touch|chmod|chown|ln|tree|du|df|ps|top|sed|awk|cut|sort|uniq|tr|xargs|test|\[|\[\[|\(\(|curl|wget|gh|docker|podman|graphify|git(?:\s+(?:-C\s+\S+|--no-pager|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|-[a-zA-Z]+))*\s+(?:status|diff|log|show|branch|rev-parse|add|commit|push|pull|fetch|checkout|switch|merge|rebase|stash|tag|worktree|remote|config)|(?:npm|pnpm|yarn|bun)\s+(?:install|i|add|remove|ci|update)|(?:uv|pip|pip3)\s+(?:sync|pip|install|venv))(?=\s|$)/i;
+  /^(?:\S*\/)?(?:echo|printf|true|false|:|ls|ll|la|cat|pwd|head|tail|grep|egrep|fgrep|rg|ag|find|fd|wc|stat|file|which|whereis|type|date|whoami|id|uname|env|printenv|sleep|cd|mkdir|rmdir|rm|cp|mv|touch|chmod|chown|ln|tree|du|df|ps|top|sed|awk|cut|sort|uniq|tr|xargs|test|\[|\[\[|\(\(|curl|wget|gh|docker|podman|git(?:\s+(?:-C\s+\S+|--no-pager|--git-dir(?:=\S+|\s+\S+)|--work-tree(?:=\S+|\s+\S+)|-[a-zA-Z]+))*\s+(?:status|diff|log|show|branch|rev-parse|add|commit|push|pull|fetch|checkout|switch|merge|rebase|stash|tag|worktree|remote|config)|(?:npm|pnpm|yarn|bun)\s+(?:install|i|add|remove|ci|update)|(?:uv|pip|pip3)\s+(?:sync|pip|install|venv))(?=\s|$)/i;
 
 // Bare interpreters / wrappers that must NEVER be cached as a reusable verified test prefix
 const BARE_INTERPRETERS = new Set([
@@ -581,7 +580,6 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
     }
   }
 
-  const hasGraphify = fs.existsSync(path.join(root, "graphify-out", "GRAPH_REPORT.md"));
   let hasTestFiles = hasExplicitTestScript;
   if (!hasTestFiles) {
     for (const testDir of ["tests", "test", "__tests__", "spec", "specs"]) {
@@ -670,7 +668,6 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
     `project_skills: ${projectSkills.map((s) => s.name).join(", ") || "(none)"}`,
     `project_agents: ${projectAgents.map((a) => a.name).join(", ") || "(none)"}`,
     `frontend_markers: ${hasFrontendMarkers}${hasNextOrNuxt ? " (next/nuxt)" : ""}`,
-    `graphify: ${hasGraphify}`,
   ];
 
   return {
@@ -685,7 +682,6 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
     forbidsPlanFilesInRepo,
     forbidsUnsolicitedTests,
     hasTestFiles,
-    hasGraphify,
     hasFrontendMarkers,
     hasNextOrNuxt,
     agentsNotesSummary,
