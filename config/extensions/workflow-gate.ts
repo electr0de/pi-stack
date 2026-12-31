@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -181,6 +181,53 @@ const SKILL_TO_PHASE: Record<string, Phase> = {
   "ponytail-audit": "review",
   "finishing-a-development-branch": "finish",
 };
+
+export type SkillStage = "pre_implement" | "post_implement" | "all";
+const POST_IMPLEMENT_SKILL_PHASES = new Set<Phase>(["verify", "review", "finish"]);
+
+export function classifySkillStage(skillName: string): "pre_implement" | "post_implement" {
+  const key = String(skillName || "").trim().toLowerCase();
+  const phase = SKILL_TO_PHASE[key];
+  return phase && POST_IMPLEMENT_SKILL_PHASES.has(phase) ? "post_implement" : "pre_implement";
+}
+
+export function ensureUntrackedGraphifyExcluded(cwd: string): boolean {
+  const graphifyDir = path.join(cwd, "graphify-out");
+  if (!fs.existsSync(graphifyDir)) return false;
+  try {
+    const rawCommon = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+      cwd,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (!rawCommon) return false;
+    const tracked = execFileSync("git", ["ls-files", "--", "graphify-out"], {
+      cwd,
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (tracked.length > 0) return false;
+
+    const commonDir = path.isAbsolute(rawCommon) ? rawCommon : path.resolve(cwd, rawCommon);
+    const infoDir = path.join(commonDir, "info");
+    const excludePath = path.join(infoDir, "exclude");
+    const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf-8") : "";
+    const hasEntry = existing
+      .split(/\r?\n/)
+      .some((line) => {
+        const trimmed = line.trim();
+        return trimmed === "graphify-out" || trimmed === "graphify-out/" || trimmed === "/graphify-out/";
+      });
+    if (hasEntry) return false;
+
+    fs.mkdirSync(infoDir, { recursive: true });
+    const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+    fs.appendFileSync(excludePath, `${prefix}graphify-out/\n`, "utf-8");
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 const REVIEWER_AGENTS = new Set(["red-team", "code-reviewer", "spec-reviewer"]);
 
@@ -1548,10 +1595,15 @@ export class WorkflowGate {
   getMissingRequiredSkills(
     repoProfile?: RepoProfile,
     repoContract?: RepoContract,
+    stage: SkillStage = "all",
   ): Array<{ name: string; path: string; reason: string }> {
     const req = this.getRequiredSkills(repoProfile, repoContract);
     const loaded = new Set(this.state.loadedSkills.map((s) => s.toLowerCase()));
-    return req.filter((r) => !loaded.has(r.name));
+    return req.filter((r) => {
+      if (loaded.has(r.name)) return false;
+      if (stage === "all") return true;
+      return classifySkillStage(r.name) === stage;
+    });
   }
 
   getKnownTestCommands(repoProfile?: RepoProfile, learned?: LearnedRepoProfile): string[] {
@@ -2241,6 +2293,18 @@ export class WorkflowGate {
     return warnings;
   }
 
+  private restoreUneditedRedTeamPass(): void {
+    if (
+      this.state.redTeamEverPassed &&
+      !this.state.postPassEdited &&
+      !this.state.needsRedTeamRerun &&
+      !this.state.reviewed
+    ) {
+      this.state.reviewed = true;
+      this.advanceForward("review", true);
+    }
+  }
+
   markVerifiedByJudge(
     command: string,
     opts?: { chromeAvailable?: boolean; verifiedBrowserUi?: boolean },
@@ -2255,6 +2319,8 @@ export class WorkflowGate {
     if (!this.hasIncompletePlanTasks()) {
       this.advanceForward("verify", true);
     }
+    this.restoreUneditedRedTeamPass();
+    this.syncDerivedPhases();
     return { changed: true, warnings: this.buildPostVerifyNudges(opts?.chromeAvailable !== false) };
   }
 
@@ -2297,6 +2363,7 @@ export class WorkflowGate {
         if (!this.hasIncompletePlanTasks()) {
           this.advanceForward("verify", true);
         }
+        this.restoreUneditedRedTeamPass();
         this.syncDerivedPhases();
         warnings.push(...this.buildPostVerifyNudges(opts?.chromeAvailable !== false));
       } else if (outcome === "ambiguous") {
@@ -2555,9 +2622,14 @@ export class WorkflowGate {
   private checkGitOrIntegrationCommand(
     command: string,
     cwd: string,
-    opts?: { chromeAvailable?: boolean; forbidsCommits?: boolean },
+    opts?: {
+      chromeAvailable?: boolean;
+      forbidsCommits?: boolean;
+      repoProfile?: RepoProfile;
+      repoContract?: RepoContract;
+    },
   ): {
-    gate: "verify" | "ui" | "review" | "incomplete_tasks" | "forbids_commits";
+    gate: "verify" | "ui" | "review" | "incomplete_tasks" | "forbids_commits" | "skills";
     reason: string;
   } | null {
     const gateAction = detectGitGateAction(command);
@@ -2575,7 +2647,27 @@ export class WorkflowGate {
     if (docsOnlyCommit) return null;
 
     const readiness = this.evaluateExitReadiness({ chromeAvailable: opts?.chromeAvailable });
-    if (readiness.ready) return null;
+    if (readiness.ready) {
+      if (
+        gateAction !== "commit" &&
+        this.state.codeEdited &&
+        !this.state.skillGateOverride
+      ) {
+        const missingPost = this.getMissingRequiredSkills(
+          opts?.repoProfile,
+          opts?.repoContract,
+          "post_implement",
+        ).filter((m) => SKILL_TO_PHASE[m.name] !== "finish");
+        if (missingPost.length > 0) {
+          const list = missingPost.map((m) => `- \`${m.name}\` (${m.reason}): read \`${m.path}\``).join("\n");
+          return {
+            gate: "skills",
+            reason: `⚠️ WORKFLOW GATE [POST-IMPLEMENT SKILLS UNREAD]: Read these verification/review skill(s) before \`${gateAction}\`:\n${list}`,
+          };
+        }
+      }
+      return null;
+    }
 
     if (gateAction === "commit") {
       const testGap = readiness.gaps.find((g) => g.kind === "unverified_tests");
@@ -2783,10 +2875,15 @@ export class WorkflowGate {
         };
       }
 
-      // Required-Skills Fulfillment Gate: ensure mandatory project skills, impeccable (on UI tasks),
-      // brainstorming, systematic-debugging, and TDD skills were actually read before editing source code!
+      // Required-Skills Fulfillment Gate (pre_implement stage): ensure mandatory project skills,
+      // impeccable (on UI tasks), brainstorming, systematic-debugging, and TDD skills were actually
+      // read before editing source code — without prematurely blocking Task 1 on verify/finish skills!
       if (isCodeFile(rel) && !isTestFile(rel) && !this.state.skillGateOverride) {
-        const missing = this.getMissingRequiredSkills(opts?.repoProfile, opts?.repoContract);
+        const missing = this.getMissingRequiredSkills(
+          opts?.repoProfile,
+          opts?.repoContract,
+          "pre_implement",
+        );
         if (missing.length > 0) {
           const list = missing.map((m) => `- \`${m.name}\` (${m.reason}): read \`${m.path}\``).join("\n");
           return {
@@ -2989,7 +3086,11 @@ export class WorkflowGate {
           };
         }
         if (!this.state.skillGateOverride) {
-          const missing = this.getMissingRequiredSkills(opts?.repoProfile, opts?.repoContract);
+          const missing = this.getMissingRequiredSkills(
+            opts?.repoProfile,
+            opts?.repoContract,
+            "pre_implement",
+          );
           if (missing.length > 0) {
             const list = missing.map((m) => `- \`${m.name}\` (${m.reason}): read \`${m.path}\``).join("\n");
             return {
@@ -3034,6 +3135,13 @@ export class WorkflowGate {
     }
 
     return null;
+  }
+
+  onSubagentDispatched(requestedAgents: readonly string[]): boolean {
+    if (requestedAgents.includes("red-team")) {
+      return this.advanceForward("review", false);
+    }
+    return false;
   }
 
   applyMilestoneReviewVerdict(
@@ -3640,6 +3748,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
 
   const refreshRepoProfiles = () => {
     repoProfile = discoverRepoProfile(cwd);
+    if (repoProfile.hasGraphify) {
+      ensureUntrackedGraphifyExcluded(cwd);
+    }
     learnedProfile = loadLearnedProfile(cwd, repoProfile.manifestFingerprint, repoProfile.agentsHash);
   };
 
@@ -4134,11 +4245,18 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         lines.push("- Graphify active: read `graphify-out/GRAPH_REPORT.md` before broad grepping, and run `graphify update .` after code edits.");
       }
 
-      // Surface missing required skills (mandatory project skills, impeccable on ALL UI tasks, brainstorming, TDD, etc.)
-      const missingSkills = gate.getMissingRequiredSkills(repoProfile, repoContract);
-      if (missingSkills.length > 0) {
-        const skList = missingSkills.map((s) => `\`${s.name}\` (${s.path})`).join(", ");
+      // Surface missing required skills split cleanly by lifecycle stage (pre-implement vs verify/finish)
+      const missingPreSkills = gate.getMissingRequiredSkills(repoProfile, repoContract, "pre_implement");
+      if (missingPreSkills.length > 0) {
+        const skList = missingPreSkills.map((s) => `\`${s.name}\` (${s.path})`).join(", ");
         lines.push(`- Required skills to read BEFORE editing code: ${skList}.`);
+      }
+      const missingPostSkills = gate
+        .getMissingRequiredSkills(repoProfile, repoContract, "post_implement")
+        .filter((s) => SKILL_TO_PHASE[s.name] !== "finish");
+      if (missingPostSkills.length > 0) {
+        const skList = missingPostSkills.map((s) => `\`${s.name}\` (${s.path})`).join(", ");
+        lines.push(`- Later-stage skills (read at verify/review, not before Task 1): ${skList}.`);
       }
 
       // Surface project-local agents (.pi/agents/*) so they are NEVER ignored by subagent's default user scope!
@@ -4607,6 +4725,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             cwd: subCwd,
             snapshot: snapshotRepoFiles(subCwd),
           });
+        }
+        if (gate.onSubagentDispatched(agents)) {
+          persistAndSync(ctx);
         }
       }
       return;

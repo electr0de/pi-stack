@@ -19,7 +19,9 @@ import {
 import workflowGateExtension, {
   WorkflowGate,
   classifyBrowserPageUsability,
+  classifySkillStage,
   createInitialState,
+  ensureUntrackedGraphifyExcluded,
   hasSessionConversationMessages,
   injectPiStackSystemContract,
   isExternalPlanPath,
@@ -1637,5 +1639,204 @@ describe("Red-Team Regression Suite (Findings #1–#11)", () => {
     assert.ok(branchWarn);
     assert.doesNotMatch(branchWarn.reason, /git commit/i);
     assert.match(branchWarn.reason, /git init -b feat/i);
+  });
+
+  test("Polish #1: phase-bound required skills do not block Task 1 on verify/finish skills, but still enforce post-implement skills before merge", () => {
+    assert.equal(classifySkillStage("brainstorming"), "pre_implement");
+    assert.equal(classifySkillStage("test-driven-development"), "pre_implement");
+    assert.equal(classifySkillStage("impeccable"), "pre_implement");
+    assert.equal(classifySkillStage("custom-repo-skill"), "pre_implement");
+    assert.equal(classifySkillStage("verification-before-completion"), "post_implement");
+    assert.equal(classifySkillStage("requesting-code-review"), "post_implement");
+    assert.equal(classifySkillStage("finishing-a-development-branch"), "post_implement");
+
+    const repo = mkRepo("polish-phase-skills");
+    writeRel(repo, "src/app.py", "def f(): return 1\n");
+    execSync("git add . && git commit -q -m init && git checkout -q -b feat/skills", { cwd: repo });
+
+    const profile = {
+      ...discoverRepoProfile(repo),
+      installedSkills: {
+        brainstorming: { name: "brainstorming", path: "/skills/brainstorming/SKILL.md" },
+        "test-driven-development": { name: "test-driven-development", path: "/skills/tdd/SKILL.md" },
+        "verification-before-completion": { name: "verification-before-completion", path: "/skills/vbc/SKILL.md" },
+        "finishing-a-development-branch": { name: "finishing-a-development-branch", path: "/skills/finish/SKILL.md" },
+      },
+    };
+
+    const gate = new WorkflowGate();
+    gate.applyTriageDecision(
+      {
+        kind: "feature",
+        needsBrainstorm: false,
+        needsBrowserVerify: false,
+        needsRedTeam: false,
+        skillsToLoad: [
+          "test-driven-development",
+          "verification-before-completion",
+          "finishing-a-development-branch",
+        ],
+        testCommand: "pytest",
+        verifyMethod: "tests",
+        libraryCheck: "none needed",
+        reason: "feature",
+      },
+      { action: "triage" },
+    );
+
+    // Before reading TDD, mutating subagent & code edits ARE blocked on pre_implement skills (and NOT listing verification-before-completion!)
+    const preBlock = gate.checkToolCall(
+      "subagent",
+      { agent: "implementer", task: "Task 1" },
+      repo,
+      { repoProfile: profile, repoContract: profile.deterministicContract, currentBranch: "feat/skills", defaultBranch: "main" },
+    );
+    assert.equal(preBlock?.gate, "skills");
+    assert.match(preBlock.reason, /test-driven-development/);
+    assert.doesNotMatch(preBlock.reason, /verification-before-completion/);
+    assert.doesNotMatch(preBlock.reason, /finishing-a-development-branch/);
+
+    // Reading TDD alone unlocks subagent(implementer) even though verification-before-completion is still unread
+    gate.recordLoadedSkill("test-driven-development");
+    const afterTdd = gate.checkToolCall(
+      "subagent",
+      { agent: "implementer", task: "Task 1" },
+      repo,
+      { repoProfile: profile, repoContract: profile.deterministicContract, currentBranch: "feat/skills", defaultBranch: "main" },
+    );
+    assert.equal(afterTdd, null);
+
+    // Simulate code edit + passing tests -> integration (git merge) now enforces unread post_implement verify skill!
+    gate.onFileMutated("src/app.py", repo, "feat/skills");
+    gate.onBashResult("pytest", "1 passed", false, 0);
+    const mergeBlock = gate.checkToolCall(
+      "bash",
+      { command: "git merge feat/skills" },
+      repo,
+      { repoProfile: profile, repoContract: profile.deterministicContract, currentBranch: "feat/skills", defaultBranch: "main" },
+    );
+    assert.equal(mergeBlock?.gate, "skills");
+    assert.match(mergeBlock.reason, /verification-before-completion/);
+    assert.doesNotMatch(mergeBlock.reason, /finishing-a-development-branch/);
+
+    // Reading verification-before-completion unlocks integration cleanly (finishing-a-development-branch never hard-blocks merge)
+    gate.recordLoadedSkill("verification-before-completion");
+    const mergeAllowed = gate.checkToolCall(
+      "bash",
+      { command: "git merge feat/skills" },
+      repo,
+      { repoProfile: profile, repoContract: profile.deterministicContract, currentBranch: "feat/skills", defaultBranch: "main" },
+    );
+    assert.equal(mergeAllowed, null);
+  });
+
+  test("Polish #2: docs-only fix + re-verification after red-team PASS restores reviewed=true, while real code edit still requires red-team", () => {
+    const repo = mkRepo("polish-redteam-docs-only");
+    const gate = new WorkflowGate();
+    gate.applyTriageDecision(
+      {
+        kind: "feature",
+        needsBrainstorm: false,
+        needsBrowserVerify: false,
+        needsRedTeam: true,
+        skillsToLoad: [],
+        testCommand: "pytest",
+        verifyMethod: "tests",
+        libraryCheck: "none needed",
+        reason: "feature",
+      },
+      { action: "triage" },
+    );
+
+    gate.onFileMutated("src/app.py", repo, "feat/x");
+    gate.onBashResult("pytest", "10 passed", false, 0);
+    gate.applyMilestoneReviewVerdict("pass", "subagent:red-team", true);
+    assert.equal(gate.state.reviewed, true);
+    assert.equal(gate.state.redTeamEverPassed, true);
+    assert.equal(gate.state.postPassEdited, false);
+
+    // Full test suite fails on a docs check (no code changed!)
+    gate.onBashResult("pytest", "FAILED tests/test_docs.py::test_view_classes_are_documented", true, 1);
+    assert.equal(gate.state.verified, false);
+    assert.equal(gate.state.reviewed, false);
+
+    // Docs-only fix in docs/json_api.rst does NOT mark postPassEdited
+    gate.onFileMutated("docs/json_api.rst", repo, "feat/x");
+    assert.equal(gate.state.postPassEdited, false);
+
+    // Re-running pytest passes -> restores reviewed=true with zero redundant red-team nudge!
+    const passRes = gate.onBashResult("pytest", "5230 passed", false, 0);
+    assert.equal(gate.state.verified, true);
+    assert.equal(gate.state.reviewed, true);
+    assert.equal(gate.state.phases.review, "complete");
+    assert.equal(
+      passRes.warnings.some((w) => /RED-TEAM/i.test(w)),
+      false,
+    );
+
+    // Contrast: editing an actual code file after red-team PASS sets postPassEdited=true -> MUST demand red-team!
+    gate.onFileMutated("src/app.py", repo, "feat/x");
+    assert.equal(gate.state.postPassEdited, true);
+    const afterCodeRes = gate.onBashResult("pytest", "5230 passed", false, 0);
+    assert.equal(gate.state.reviewed, false);
+    assert.equal(
+      afterCodeRes.warnings.some((w) => /RED-TEAM/i.test(w)),
+      true,
+    );
+  });
+
+  test("Polish #3: dispatching subagent(red-team) immediately transitions active phase to review even with an open wrap-up plan task", () => {
+    const gate = new WorkflowGate();
+    gate.applyTriageDecision(
+      {
+        kind: "feature",
+        needsBrainstorm: false,
+        needsBrowserVerify: false,
+        needsRedTeam: true,
+        skillsToLoad: [],
+        testCommand: "pytest",
+        verifyMethod: "tests",
+        libraryCheck: "none needed",
+        reason: "feature",
+      },
+      { action: "triage" },
+    );
+    gate.onPlanTracker({ action: "init", tasks: ["Task 1", "Task 2: verify & red-team"] }, false);
+    gate.onPlanTracker({ action: "update", index: 0, status: "complete" }, false);
+    gate.onPlanTracker({ action: "update", index: 1, status: "in_progress" }, false);
+    assert.equal(gate.state.currentPhase, "execute");
+
+    // Non-red-team subagent keeps phase in execute
+    assert.equal(gate.onSubagentDispatched(["spec-reviewer"]), false);
+    assert.equal(gate.state.currentPhase, "execute");
+
+    // Dispatching red-team immediately transitions to review!
+    assert.equal(gate.onSubagentDispatched(["red-team"]), true);
+    assert.equal(gate.state.currentPhase, "review");
+    assert.equal(gate.state.phases.review, "active");
+  });
+
+  test("Polish #4A: ensureUntrackedGraphifyExcluded hides untracked graphify-out via local .git/info/exclude without touching .gitignore or tracked dirs", () => {
+    // Case 1: untracked graphify-out/ -> excluded locally, idempotent, git status clean, .gitignore untouched
+    const repo1 = mkRepo("polish-graphify-untracked");
+    writeRel(repo1, "README.md", "# hello\n");
+    execSync("git add README.md && git commit -q -m init", { cwd: repo1 });
+    writeRel(repo1, "graphify-out/graph.json", "{}");
+    assert.match(execSync("git status --porcelain", { cwd: repo1, encoding: "utf8" }), /graphify-out/);
+
+    assert.equal(ensureUntrackedGraphifyExcluded(repo1), true);
+    assert.equal(ensureUntrackedGraphifyExcluded(repo1), false); // idempotent
+    assert.equal(fs.existsSync(path.join(repo1, ".gitignore")), false);
+    assert.equal(execSync("git status --porcelain", { cwd: repo1, encoding: "utf8" }).trim(), "");
+    const excludeContent = fs.readFileSync(path.join(repo1, ".git", "info", "exclude"), "utf8");
+    assert.equal(excludeContent.split(/\r?\n/).filter((l) => l.trim() === "graphify-out/").length, 1);
+
+    // Case 2: tracked graphify-out/ -> untouched!
+    const repo2 = mkRepo("polish-graphify-tracked");
+    writeRel(repo2, "graphify-out/graph.json", "{}");
+    execSync("git add graphify-out/graph.json && git commit -q -m track-graph", { cwd: repo2 });
+    assert.equal(ensureUntrackedGraphifyExcluded(repo2), false);
+    const exclude2 = fs.readFileSync(path.join(repo2, ".git", "info", "exclude"), "utf8");
+    assert.doesNotMatch(exclude2, /graphify-out/);
   });
 });
