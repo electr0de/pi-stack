@@ -38,7 +38,7 @@ Immediately after `REPORT.md` is validated, **automatically** produce `AGENT_REF
 - **Hard size budget:** Target **800–1,800 words** (≤ 2,500 tokens max). If the topic is huge, link sections of `REPORT.md` by exact heading rather than duplicating prose.
 - **Zero fluff:** No executive narrative, no rhetorical framing, no filler transitions. Pure high-density facts, tables, exact code/CLI/config blocks, and explicit constraints.
 - **Grounded strictly in `REPORT.md` + `sources.jsonl`:** Never introduce any claim, version number, flag, or URL not already verified in `REPORT.md`. Mark uncertain or rapidly changing facts with `[VERIFY]`.
-- **Retrieval-friendly headings:** Flat, descriptive `##` headings so `grep`, `ctx_search`, or `graphify` can jump directly to one section.
+- **Retrieval-friendly headings:** Flat, descriptive `##` headings so `grep` or `ctx_search` can jump directly to one section.
 
 ### Required Template for `AGENT_REFERENCE.md`
 ```markdown

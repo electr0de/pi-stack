@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end isolated container test for Pi Optimized Stack.
 # Runs the REAL install.sh (fail-fast error path, legacy failed-run artifact archiving & purge,
-# baseline preservation, all 7 npm packages, universal skills, graphifyy CLI, PATH wiring,
+# baseline preservation, all 6 npm packages, universal skills, PATH wiring,
 # smart settings merge, degoog web-search.json wiring) and restore.sh --full inside a
 # disposable Podman/Docker container with this repo mounted READ-ONLY (:ro).
 set -euo pipefail
@@ -122,12 +122,13 @@ EOF
       const srcs = s.packages.map(p => typeof p === "string" ? p : p.source);
       for (const req of [
         "npm:pi-web-access", "npm:pi-chrome-dev-tools",
-        "npm:context-mode", "npm:@dietrichgebert/ponytail", "npm:graphify-pi",
+        "npm:context-mode", "npm:@dietrichgebert/ponytail",
         "npm:pi-superpowers-plus", "npm:@insaidermobile-ux/pi-security-review",
         "npm:friend-custom-pkg"
       ]) {
         if (!srcs.includes(req)) throw new Error("Missing package in settings.json: " + req);
       }
+      if (srcs.includes("npm:graphify-pi")) throw new Error("Deprecated npm:graphify-pi must be stripped");
       const ws = JSON.parse(fs.readFileSync(process.env.HOME + "/.pi/agent/web-search.json", "utf8"));
       if (ws.provider !== "degoog" || ws.degoogBaseUrl !== "http://10.0.0.5:4444" || ws.allowHttpBaseUrls !== true) {
         throw new Error("web-search.json degoog fields invalid");
@@ -145,18 +146,15 @@ EOF
     '\''
 
     # Verify loopback + public explicit opt-out + idempotent re-run
-    /stack/install.sh --yes --degoog-url http://127.0.0.1:4444 --skip-packages --skip-skills --skip-graphify >/dev/null
+    /stack/install.sh --yes --degoog-url http://127.0.0.1:4444 --skip-packages --skip-skills >/dev/null
     grep -q "\"127.0.0.1/32\"" "$HOME/.pi/agent/web-search.json" && echo "OK: loopback degoog SSRF range wired"
-    /stack/install.sh --yes --public-degoog --skip-packages --skip-skills --skip-graphify >/dev/null
+    /stack/install.sh --yes --public-degoog --skip-packages --skip-skills >/dev/null
     ! grep -q "degoogBaseUrl" "$HOME/.pi/agent/web-search.json" && echo "OK: --public-degoog explicit opt-out verified"
 
     pi list >/dev/null && echo "OK: pi list"
     python3 "$HOME/.agents/skills/deep-research/scripts/validate_report.py" --help >/dev/null && echo "OK: deep-research python scripts"
-    graphify --version
     mkdir -p /tmp/sample-repo
     printf "def add(a, b):\n    return a + b\n" > /tmp/sample-repo/calc.py
-    (cd /tmp/sample-repo && graphify update .)
-    test -f /tmp/sample-repo/graphify-out/GRAPH_REPORT.md && echo "OK: graphify CLI built GRAPH_REPORT.md"
 
     node --experimental-strip-types -e '\''
       import { WorkflowGate } from "/home/tester/.pi/agent/extensions/workflow-gate.ts";

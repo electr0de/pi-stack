@@ -21,7 +21,6 @@ import workflowGateExtension, {
   classifyBrowserPageUsability,
   classifySkillStage,
   createInitialState,
-  ensureUntrackedGraphifyExcluded,
   hasSessionConversationMessages,
   injectPiStackSystemContract,
   isExternalPlanPath,
@@ -1572,7 +1571,9 @@ describe("Red-Team Regression Suite (Findings #1–#11)", () => {
       modelReplies: [
         // 1. judgeTriageDecision approves feature without brainstorm
         { approve: true, reason: "clear spec" },
-        // 2. judgePostPassEditNeedsReview receives delta = 2 (NOT total = 62!) and approves cosmetic polish
+        // 2. judgeTddAndTestCompletion checks prod-first direct edit on first pytest pass
+        { testCompleted: true, tddFollowed: true, severity: "pass", reason: "tests passed" },
+        // 3. judgePostPassEditNeedsReview receives delta = 2 (NOT total = 62!) and approves cosmetic polish
         { needsReview: false, reason: "2-line comment polish" },
       ],
     });
@@ -1785,7 +1786,8 @@ describe("Red-Team Regression Suite (Findings #1–#11)", () => {
     );
   });
 
-  test("Polish #3: dispatching subagent(red-team) immediately transitions active phase to review even with an open wrap-up plan task", () => {
+  test("Polish #3 (upgraded): red-team is strictly blocked while plan_tracker tasks are open, and transitions to review once tasks + verify pass", () => {
+    const repo = mkRepo("polish-review-only-rt");
     const gate = new WorkflowGate();
     gate.applyTriageDecision(
       {
@@ -1801,7 +1803,8 @@ describe("Red-Team Regression Suite (Findings #1–#11)", () => {
       },
       { action: "triage" },
     );
-    gate.onPlanTracker({ action: "init", tasks: ["Task 1", "Task 2: verify & red-team"] }, false);
+    const initRes = gate.onPlanTracker({ action: "init", tasks: ["Task 1", "Task 2: verify & red-team"] }, false);
+    assert.match(String(initRes.warning || ""), /PLAN TRACKER SCOPE/i);
     gate.onPlanTracker({ action: "update", index: 0, status: "complete" }, false);
     gate.onPlanTracker({ action: "update", index: 1, status: "in_progress" }, false);
     assert.equal(gate.state.currentPhase, "execute");
@@ -1810,33 +1813,18 @@ describe("Red-Team Regression Suite (Findings #1–#11)", () => {
     assert.equal(gate.onSubagentDispatched(["spec-reviewer"]), false);
     assert.equal(gate.state.currentPhase, "execute");
 
-    // Dispatching red-team immediately transitions to review!
+    // Red-team is strictly BLOCKED while plan_tracker tasks remain incomplete!
+    const blocked = gate.checkToolCall("subagent", { agent: "red-team", task: "audit" }, repo);
+    assert.equal(blocked?.gate, "red_team_order");
+    assert.match(String(blocked?.reason || ""), /REVIEW PHASE ONLY/i);
+
+    // Complete final task + verify tests -> red-team now allowed & transitions immediately to review!
+    gate.onPlanTracker({ action: "update", index: 1, status: "complete" }, false);
+    gate.state.codeEdited = true;
+    gate.onBashResult("pytest", "2 passed in 0.1s", false, 0, ["pytest"]);
+    assert.equal(gate.checkToolCall("subagent", { agent: "red-team", task: "audit" }, repo), null);
     assert.equal(gate.onSubagentDispatched(["red-team"]), true);
     assert.equal(gate.state.currentPhase, "review");
     assert.equal(gate.state.phases.review, "active");
-  });
-
-  test("Polish #4A: ensureUntrackedGraphifyExcluded hides untracked graphify-out via local .git/info/exclude without touching .gitignore or tracked dirs", () => {
-    // Case 1: untracked graphify-out/ -> excluded locally, idempotent, git status clean, .gitignore untouched
-    const repo1 = mkRepo("polish-graphify-untracked");
-    writeRel(repo1, "README.md", "# hello\n");
-    execSync("git add README.md && git commit -q -m init", { cwd: repo1 });
-    writeRel(repo1, "graphify-out/graph.json", "{}");
-    assert.match(execSync("git status --porcelain", { cwd: repo1, encoding: "utf8" }), /graphify-out/);
-
-    assert.equal(ensureUntrackedGraphifyExcluded(repo1), true);
-    assert.equal(ensureUntrackedGraphifyExcluded(repo1), false); // idempotent
-    assert.equal(fs.existsSync(path.join(repo1, ".gitignore")), false);
-    assert.equal(execSync("git status --porcelain", { cwd: repo1, encoding: "utf8" }).trim(), "");
-    const excludeContent = fs.readFileSync(path.join(repo1, ".git", "info", "exclude"), "utf8");
-    assert.equal(excludeContent.split(/\r?\n/).filter((l) => l.trim() === "graphify-out/").length, 1);
-
-    // Case 2: tracked graphify-out/ -> untouched!
-    const repo2 = mkRepo("polish-graphify-tracked");
-    writeRel(repo2, "graphify-out/graph.json", "{}");
-    execSync("git add graphify-out/graph.json && git commit -q -m track-graph", { cwd: repo2 });
-    assert.equal(ensureUntrackedGraphifyExcluded(repo2), false);
-    const exclude2 = fs.readFileSync(path.join(repo2, ".git", "info", "exclude"), "utf8");
-    assert.doesNotMatch(exclude2, /graphify-out/);
   });
 });

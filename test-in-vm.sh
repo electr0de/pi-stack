@@ -5,7 +5,7 @@
 #   1. Local-First fail-fast when neither Docker nor Podman is installed
 #   2. Legacy/failed-run artifact archiving & purge + baseline backup preservation
 #   3. Automatic rootless podman-compose install + SELinux :Z + 5-container degoog startup
-#   4. Live /readyz + /api/search + pi-web-access searchWithDegoog + graphify CLI
+#   4. Live /readyz + /api/search + pi-web-access searchWithDegoog
 #   5. Idempotent re-run & full ./restore.sh --full rollback
 set -euo pipefail
 
@@ -177,7 +177,7 @@ LATEST_BK="$(cat "$HOME/.pi/agent/backups/.pi-stack-latest-backup")"
 test -f "$LATEST_BK/failed-run-artifacts/degoog/compose.yaml" && echo "OK: broken degoog artifacts archived"
 grep -qxF "VM ORIGINAL SYSTEM" "$(cat "$HOME/.pi/agent/backups/.pi-stack-baseline-backup")/files/pi/SYSTEM.md" && echo "OK: original baseline intact"
 
-echo "--- [5/7] Verifying live 5-container degoog, /api/search, pi-web-access & graphify ---"
+echo "--- [5/7] Verifying live 5-container degoog, /api/search & pi-web-access ---"
 podman ps --format '{{.Names}} {{.Status}}'
 curl -fsS http://127.0.0.1:4444/readyz && echo ""
 node --experimental-strip-types -e '
@@ -186,12 +186,6 @@ node --experimental-strip-types -e '
   if (!Array.isArray(res.results)) throw new Error("pi-web-access searchWithDegoog failed");
   console.log("OK: pi-web-access searchWithDegoog returned", res.results.length, "results");
 '
-# Verify graphify in a fresh login shell
-bash -lc 'graphify --version'
-mkdir -p /tmp/vm-repo
-printf "def hello():\n    return 42\n" > /tmp/vm-repo/app.py
-bash -lc 'cd /tmp/vm-repo && graphify update .'
-test -f /tmp/vm-repo/graphify-out/GRAPH_REPORT.md && echo "OK: graphify built GRAPH_REPORT.md in fresh login shell"
 
 echo "--- [6/7] Verifying idempotent re-run ---"
 ./install.sh --yes

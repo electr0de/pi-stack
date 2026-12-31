@@ -56,7 +56,6 @@ ASSUME_YES=0
 UPGRADE_MODE=0
 SKIP_PACKAGES=0
 SKIP_SKILLS=0
-SKIP_GRAPHIFY=0
 SKIP_WEB_CONFIG=0
 DEGOOG_MODE=""         # local | url | public
 DEGOOG_MODE_EXPLICIT=0
@@ -93,7 +92,6 @@ Options:
   --critic-model <model>  Decision model: auto-free (default), active, or <provider>/<model-id>
   --skip-packages         Skip `pi install` for npm packages
   --skip-skills           Skip `npx skills add` for impeccable and deep-research
-  --skip-graphify         Skip `graphifyy` Python CLI installation
   --skip-web-config       Do not write/update web-search.json or start local degoog
   --keep-builtins         Do not add -builtin:mcp / -builtin:llama.cpp to settings.json
   -h, --help              Show this help message
@@ -108,7 +106,6 @@ while [ $# -gt 0 ]; do
       ASSUME_YES=1
       SKIP_PACKAGES=1
       SKIP_SKILLS=1
-      SKIP_GRAPHIFY=1
       ;;
     --dry-run) DRY_RUN=1 ;;
     --auto-degoog)
@@ -147,7 +144,7 @@ while [ $# -gt 0 ]; do
       ;;
     --skip-packages) SKIP_PACKAGES=1 ;;
     --skip-skills) SKIP_SKILLS=1 ;;
-    --skip-graphify) SKIP_GRAPHIFY=1 ;;
+    --skip-graphify) ;; # deprecated no-op (Graphify removed from pi-stack)
     --skip-web-config) SKIP_WEB_CONFIG=1 ;;
     --keep-builtins) DISABLE_UNUSED_BUILTINS=0 ;;
     -h|--help) usage; exit 0 ;;
@@ -298,7 +295,6 @@ HAS_NPM=0
 HAS_GIT=0; GIT_VER="missing"
 HAS_PY=0; PY_VER="missing"
 HAS_UV=0; HAS_PIPX=0; HAS_PIP=0
-HAS_GRAPHIFY=0; GRAPHIFY_VER="missing"
 HAS_CHROME=0; CHROME_BIN=""
 
 is_real_pi_cli() {
@@ -349,15 +345,6 @@ if command -v python3 >/dev/null 2>&1; then
 fi
 command -v uv >/dev/null 2>&1 && HAS_UV=1
 command -v pipx >/dev/null 2>&1 && HAS_PIPX=1
-
-# Also check ~/.local/bin in case PATH hasn't been refreshed yet
-if command -v graphify >/dev/null 2>&1; then
-  HAS_GRAPHIFY=1
-  GRAPHIFY_VER="$(graphify --version 2>/dev/null || echo 'installed')"
-elif [ -x "$HOME/.local/bin/graphify" ]; then
-  HAS_GRAPHIFY=1
-  GRAPHIFY_VER="$("$HOME/.local/bin/graphify" --version 2>/dev/null || echo 'installed (in ~/.local/bin)')"
-fi
 
 for cb in google-chrome google-chrome-stable chromium chromium-browser brave brave-browser; do
   if command -v "$cb" >/dev/null 2>&1; then
@@ -487,9 +474,8 @@ fi
 printf "  %-22s %s\n" "Node.js (>=24.15):" "$([ "$HAS_NODE" -eq 1 ] && echo "$([ "$NODE_OK" -eq 1 ] && echo "OK" || echo "WARN - older") ($NODE_VER)" || echo "MISSING (required)")"
 printf "  %-22s %s\n" "npm / npx:"       "$([ "$HAS_NPM" -eq 1 ] && echo "OK" || echo "MISSING (required)")"
 printf "  %-22s %s\n" "git:"             "$([ "$HAS_GIT" -eq 1 ] && echo "OK ($GIT_VER)" || echo "MISSING (required)")"
-printf "  %-22s %s\n" "python3:"         "$([ "$HAS_PY" -eq 1 ] && echo "OK ($PY_VER)" || echo "missing (optional; needed for graphify/scripts)")"
+printf "  %-22s %s\n" "python3:"         "$([ "$HAS_PY" -eq 1 ] && echo "OK ($PY_VER)" || echo "missing (optional; needed for deep-research validators)")"
 printf "  %-22s %s\n" "uv / pipx / pip:" "$([ "$HAS_UV" -eq 1 ] && echo "uv" || { [ "$HAS_PIPX" -eq 1 ] && echo "pipx" || { [ "$HAS_PIP" -eq 1 ] && echo "pip" || echo "missing"; }; })"
-printf "  %-22s %s\n" "graphify CLI:"    "$([ "$HAS_GRAPHIFY" -eq 1 ] && echo "OK ($GRAPHIFY_VER)" || echo "not installed yet (install.sh can install via uv/pipx/pip)")"
 if [ "$CONTAINER_RUNTIME" = "none" ]; then
   printf "  %-22s %s\n" "Container runtime:" "MISSING (install Docker or Podman for local degoog)"
 else
@@ -622,29 +608,6 @@ if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
     esac
   fi
 
-  # Graphify CLI prompt
-  if [ "$SKIP_GRAPHIFY" -eq 0 ] && [ "$HAS_GRAPHIFY" -eq 0 ]; then
-    if [ "$HAS_UV" -eq 1 ] || [ "$HAS_PIPX" -eq 1 ] || [ "$HAS_PIP" -eq 1 ]; then
-      printf "Install graphifyy Python CLI for local AST code graphs? [Y/n]: "
-      read -r g_reply
-      case "${g_reply:-y}" in
-        y|Y|yes|YES) ;;
-        *) SKIP_GRAPHIFY=1 ;;
-      esac
-    else
-      warn "Neither uv, pipx, nor python3-pip was found; graphify CLI cannot be installed automatically."
-      printf "Continue without graphify CLI (you can install uv + graphifyy later)? [y/N]: "
-      read -r g_skip
-      case "$g_skip" in
-        y|Y|yes|YES) SKIP_GRAPHIFY=1 ;;
-        *)
-          LAST_ERROR_HINT="Install uv (https://docs.astral.sh/uv/) or pipx, then re-run ./install.sh."
-          exit 1
-          ;;
-      esac
-    fi
-  fi
-
   # Decision Model Critic prompt
   if [ -z "$CRITIC_MODE_ARG" ] && [ -z "$CRITIC_MODEL_ARG" ]; then
     HAS_OPENROUTER_AUTH=0
@@ -757,9 +720,8 @@ if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
   # Pre-install summary confirmation
   echo "Ready to install Pi Optimized Stack:"
   echo "  - Backup dir:    $BACKUPS_ROOT"
-  echo "  - Pi packages:   $([ "$SKIP_PACKAGES" -eq 0 ] && echo "7 stock packages" || echo "skipped")"
+  echo "  - Pi packages:   $([ "$SKIP_PACKAGES" -eq 0 ] && echo "6 stock packages" || echo "skipped")"
   echo "  - Skills:        $([ "$SKIP_SKILLS" -eq 0 ] && echo "impeccable + deep-research + research-bridge" || echo "skipped")"
-  echo "  - Graphify CLI:  $([ "$SKIP_GRAPHIFY" -eq 0 ] && echo "install/verify graphifyy" || echo "skipped")"
   echo "  - Decision model: mode=$CRITIC_MODE_ARG, model=$CRITIC_MODEL_ARG"
   if [ "$SKIP_WEB_CONFIG" -eq 1 ]; then
     echo "  - Web search:    skipped"
@@ -1002,7 +964,6 @@ STACK_PACKAGES=(
   "npm:pi-chrome-dev-tools"
   "npm:context-mode"
   "npm:@dietrichgebert/ponytail"
-  "npm:graphify-pi"
   "npm:pi-superpowers-plus"
   "npm:@insaidermobile-ux/pi-security-review"
 )
@@ -1078,41 +1039,12 @@ node -e '
 ' "$RUN_BACKUP_DIR/added-skills.json" "${PREV_LATEST_DIR:-}" "${ADDED_SKILLS[@]}"
 
 # ---------------------------------------------------------------------------
-# 6. Install graphifyy CLI & Ensure ~/.local/bin in PATH
+# 6. Ensure ~/.local/bin in PATH (for userspace podman-compose if installed)
 # ---------------------------------------------------------------------------
-CURRENT_STEP="install-graphify"
-GRAPHIFY_INSTALLER=""
-if [ -z "$GRAPHIFY_INSTALLER" ] && [ -n "${PREV_LATEST_DIR:-}" ] && [ -f "$PREV_LATEST_DIR/added-graphify.txt" ]; then
-  GRAPHIFY_INSTALLER="$(cat "$PREV_LATEST_DIR/added-graphify.txt" 2>/dev/null || true)"
-fi
-
-if [ "$SKIP_GRAPHIFY" -eq 0 ]; then
-  if [ "$HAS_GRAPHIFY" -eq 1 ]; then
-    ok "graphify CLI already installed: $GRAPHIFY_VER"
-  else
-    info "Installing graphify CLI (graphifyy)..."
-    if [ "$HAS_UV" -eq 1 ]; then
-      uv tool install graphifyy && GRAPHIFY_INSTALLER="uv" && ok "Installed graphifyy via uv" || warn "uv tool install graphifyy failed."
-    elif [ "$HAS_PIPX" -eq 1 ]; then
-      pipx install graphifyy && GRAPHIFY_INSTALLER="pipx" && ok "Installed graphifyy via pipx" || warn "pipx install graphifyy failed."
-    elif [ "$HAS_PIP" -eq 1 ]; then
-      if python3 -m pip install --user graphifyy 2>/dev/null || python3 -m pip install --user --break-system-packages graphifyy 2>/dev/null; then
-        GRAPHIFY_INSTALLER="pip"
-        ok "Installed graphifyy via pip --user"
-      else
-        warn "pip install graphifyy failed."
-      fi
-    else
-      warn "Neither uv, pipx, nor python3-pip found — skipping graphifyy CLI install."
-    fi
-  fi
-fi
-printf '%s\n' "$GRAPHIFY_INSTALLER" > "$RUN_BACKUP_DIR/added-graphify.txt"
-
-# Ensure ~/.local/bin is in PATH in shell rc if missing
+CURRENT_STEP="ensure-local-bin-path"
 ADDED_SHELL_PATH=0
 if ! echo ":$PATH:" | grep -q ":$HOME/.local/bin:"; then
-  if [ -x "$HOME/.local/bin/graphify" ] || [ -x "$HOME/.local/bin/podman-compose" ] || [ -n "$GRAPHIFY_INSTALLER" ]; then
+  if [ -x "$HOME/.local/bin/podman-compose" ]; then
     touch "$SHELL_RC"
     if ! grep -q '# >>> pi-stack path >>>' "$SHELL_RC" 2>/dev/null; then
       printf '\n# >>> pi-stack path >>>\nexport PATH="$HOME/.local/bin:$PATH"\n# <<< pi-stack path <<<\n' >> "$SHELL_RC"
@@ -1562,7 +1494,7 @@ fi
 
 if [ -d "$PI_AGENT_DIR/skills/graphify" ]; then
   rm -rf "$PI_AGENT_DIR/skills/graphify"
-  warn "Removed duplicate ~/.pi/agent/skills/graphify (backed up; graphify-pi provides the native skill)."
+  warn "Removed deprecated ~/.pi/agent/skills/graphify (backed up; Graphify removed from pi-stack)."
 fi
 
 # Always update pi-stack's own runtime contract, extensions, and research-bridge skill
@@ -1583,7 +1515,7 @@ if [ "$UPGRADE_MODE" -eq 0 ] || [ ! -f "$PI_AGENT_DIR/worktree-helper.json" ]; t
 fi
 
 # Subagent role files: fresh install writes clean copies; --upgrade updates role prompts
-# while preserving any user-pinned `model:` frontmatter line on each bundled role!
+# while preserving any user-pinned `model:` frontmatter line AND union-merging any user-added `tools:`!
 if [ "$UPGRADE_MODE" -eq 0 ]; then
   cp "$CONFIG_DIR/agents/"*.md "$PI_AGENT_DIR/agents/"
 else
@@ -1591,6 +1523,11 @@ else
     const fs = require("fs");
     const path = require("path");
     const [srcDir, dstDir] = process.argv.slice(1);
+    const parseTools = (fmText) => {
+      const m = fmText.match(/^\s*tools\s*:\s*(.+)$/m);
+      if (!m) return [];
+      return m[1].split(",").map((s) => s.trim()).filter(Boolean);
+    };
     for (const file of fs.readdirSync(srcDir)) {
       if (!file.endsWith(".md")) continue;
       const srcPath = path.join(srcDir, file);
@@ -1599,19 +1536,22 @@ else
       if (fs.existsSync(dstPath)) {
         const prevContent = fs.readFileSync(dstPath, "utf8");
         const prevFm = prevContent.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-        if (prevFm) {
+        const nextFm = nextContent.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+        if (prevFm && nextFm) {
+          let mergedFm = nextFm[1];
+          const prevTools = parseTools(prevFm[1]);
+          const nextTools = parseTools(mergedFm);
+          if (prevTools.length > 0 && nextTools.length > 0) {
+            const mergedTools = [...new Set([...nextTools, ...prevTools])];
+            mergedFm = mergedFm.replace(/^(\s*tools\s*:\s*).+$/m, `$1${mergedTools.join(", ")}`);
+          }
           const modelLine = prevFm[1]
             .split(/\r?\n/)
             .find((l) => /^\s*model\s*:\s*\S+/.test(l));
-          if (modelLine) {
-            const nextFm = nextContent.match(/^---\r?\n([\s\S]*?)\r?\n---/);
-            if (nextFm && !/^\s*model\s*:/m.test(nextFm[1])) {
-              nextContent = nextContent.replace(
-                /^---\r?\n([\s\S]*?)\r?\n---/,
-                `---\n$1\n${modelLine.trim()}\n---`,
-              );
-            }
+          if (modelLine && !/^\s*model\s*:/m.test(mergedFm)) {
+            mergedFm = `${mergedFm}\n${modelLine.trim()}`;
           }
+          nextContent = nextContent.replace(/^---\r?\n[\s\S]*?\r?\n---/, `---\n${mergedFm}\n---`);
         }
       }
       fs.writeFileSync(dstPath, nextContent, "utf8");
@@ -1683,19 +1623,19 @@ node -e '
     settings.$schema = "https://pi.dev/schemas/settings.schema.json";
   }
 
-  // Ordered stack packages: context-mode & ponytail MUST load before graphify-pi
+  // Ordered stack packages (deprecated npm:graphify-pi is stripped cleanly on upgrade/install)
   const orderedStack = [
     "npm:pi-web-access",
     "npm:pi-chrome-dev-tools",
     { source: "npm:context-mode", skills: ["pi/skills", "!pi/skills/ctx-upgrade"] },
     { source: "npm:@dietrichgebert/ponytail", skills: ["skills/ponytail-review", "skills/ponytail-audit"] },
-    "npm:graphify-pi",
     {
       source: "npm:pi-superpowers-plus",
       extensions: ["extensions/plan-tracker.ts", "extensions/subagent/index.ts"],
     },
     "npm:@insaidermobile-ux/pi-security-review",
   ];
+  const deprecatedSources = new Set(["npm:graphify-pi"]);
 
   const sourceOf = (entry) => (typeof entry === "string" ? entry : entry?.source);
   const stackSources = new Set(orderedStack.map(sourceOf));
@@ -1703,7 +1643,7 @@ node -e '
   const existing = Array.isArray(settings.packages) ? settings.packages : [];
   const extras = existing.filter((p) => {
     const src = sourceOf(p);
-    return src && !stackSources.has(src);
+    return src && !stackSources.has(src) && !deprecatedSources.has(src);
   });
 
   settings.packages = [...orderedStack, ...extras];
@@ -1743,10 +1683,6 @@ node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$PONY
 [ -f "$WEB_SEARCH_CFG" ] && node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "$WEB_SEARCH_CFG"
 ok "JSON configs valid."
 
-if [ "$SKIP_GRAPHIFY" -eq 0 ] && command -v graphify >/dev/null 2>&1; then
-  ok "graphify CLI verified: $(graphify --version 2>/dev/null || echo 'ready')"
-fi
-
 write_state_json "installed" "" ""
 INSTALL_COMPLETE=1
 
@@ -1783,15 +1719,9 @@ ${LOCAL_DEGOOG_HINT}
 Decision model config:
   $PI_AGENT_DIR/workflow-gate.json ($EFFECTIVE_CRITIC_SUMMARY)
 
-IMPORTANT — Graphify is per-repo opt-in (NOT active globally by default):
-  To activate Graphify in any project, open Pi in that repo and run:
-    /graphify .
-  (Or run 'graphify update .' in your terminal, then check Pi's footer
-   for "graphify active · report available".)
-
 To restore your original setup at any time:
   $SCRIPT_DIR/restore.sh          # restore configs & web-search.json
-  $SCRIPT_DIR/restore.sh --full   # also remove packages, skills, graphify, & local degoog
+  $SCRIPT_DIR/restore.sh --full   # also remove packages, skills, & local degoog
 
 See README.md for the full prerequisite, workflow, and troubleshooting guide.
 EOF

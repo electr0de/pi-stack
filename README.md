@@ -12,7 +12,7 @@ Install these first. `install.sh` checks what is available before changing anyth
 | Node.js (>= 24.15) + `npm`/`npx` | `context-mode`, skills, installer *(required)* | [nodejs.org](https://nodejs.org/) / `fnm` / `nvm` |
 | `git` | Skill installs, worktrees *(required)* | OS package manager |
 | Docker or Podman + Compose | Local `degoog` search *(default)* | **Arch:** `pacman -S podman podman-compose`<br>**Fedora/Bazzite:** Podman built-in + `uv tool install podman-compose`<br>**Ubuntu/Debian:** Docker Engine or `apt install podman podman-compose`<br>**macOS:** `brew install --cask docker` |
-| Python 3.9+ and `uv` (or `pipx`/`pip`) | Graphify CLI and research validators | `curl -LsSf https://astral.sh/uv/install.sh \| sh` |
+| Python 3.9+ *(optional)* | `deep-research` report validators | OS package manager or `uv` |
 | Chrome / Chromium *(optional)* | Browser debugging tools | System Chrome, Chromium, or Brave |
 
 ## Install
@@ -30,7 +30,7 @@ Non-interactive flags:
 ./install.sh --yes --public-degoog                 # opt out of local containers and use public degoog.org
 ```
 
-Other flags: `--upgrade`, `--critic-mode <shortcuts-only|always|off>`, `--critic-model <auto-free|active|provider/id>`, `--skip-packages`, `--skip-skills`, `--skip-graphify`, `--skip-web-config`, `--keep-builtins`.
+Other flags: `--upgrade`, `--critic-mode <shortcuts-only|always|off>`, `--critic-model <auto-free|active|provider/id>`, `--skip-packages`, `--skip-skills`, `--skip-web-config`, `--keep-builtins`.
 
 **Backups and retries:** Your original pre-stack config is saved once as an immutable baseline under `~/.pi/agent/backups/`. If an install fails halfway, re-running `./install.sh` archives and cleans up the leftover artifacts automatically. Local `degoog` will never silently fall back to public `degoog.org` if containers fail.
 
@@ -41,14 +41,14 @@ For hosting `degoog` on a separate server or NAS (e.g., Unraid), see [degoog/REA
 - **Small tweaks vs. larger tasks:** Quick 1-file fixes and localized 1-file CSS/palette tweaks go straight to coding and verification (touching a 2nd source file triggers scope-drift re-triage). Features, refactors, and full UI redesigns pause on Turn 1, ask clarifying questions one at a time via `ask_user`, save design/plan docs, and wait for your approval (picking **Direct** or **Subagent-Driven** execution). Click **Allow** in any gate prompt or run `/workflow-bypass` to skip.
 - **Git & exit readiness gates:** Brainstormed work cannot edit directly on your default branch (`main`/`master`) or outside a git branch. Merging, pushing, opening PRs/MRs, tagging, and publishing are blocked until tests pass, browser UI checks pass (Chrome DevTools or headless Playwright/Cypress/smoke scripts), plan tasks are complete, and `red-team` passes (including re-runs after a `BLOCK`).
 - **Multi-task sessions, interrupts & redirections:** Sending a new request after a task finishes starts a fresh task cycle in the same session without losing cached browser tools. Pressing Escape or redirecting mid-task lets the critic separate a course correction (steer) from abandoning the task for a new one (pivot).
+- **Phase-aware briefings & review-only `red-team`:** `SYSTEM_CONTRACT.md` stays lean and static (100% KV-cache friendly) while each phase (`brainstorm → plan → execute → verify → review → finish`) injects only its own instructions when that phase opens. `red-team` is strictly confined to `review` after all `plan_tracker` tasks and verification pass.
 - **Browser tools:** Chrome tools stay off on backend and CLI sessions, turn on once at Turn 1 for UI tasks so prompt caching stays intact, and auto-skip on headless servers without a display.
-- **Graphify is opt-in per repo:** Nothing runs globally. Inside a project, run `/graphify .` (or `graphify update .`) to build the code graph; Pi's footer will show `graphify active`. Add `graphify-out/` to your `.gitignore`.
 - **No `.pi/` clutter in repos:** Workflow state and learned repo profiles are stored outside your repos in `~/.pi/agent/workflow-gate/`.
-- **Reviews and deep research:** Non-trivial tasks finish with a read-only `red-team` subagent pass. Asking Pi for deep research produces both `REPORT.md` (for humans, with citations) and `AGENT_REFERENCE.md` (compact reference for coding agents).
+- **Reviews and deep research:** Non-trivial tasks finish with a read-only `red-team` subagent pass (skipping redundant per-task `code-reviewer` loops during subagent execution). Asking Pi for deep research produces both `REPORT.md` (for humans, with citations) and `AGENT_REFERENCE.md` (compact reference for coding agents).
 
 ## Decision Model Configuration
 
-Before editing code, Pi calls `workflow_decision` to declare the task type, test command, and whether brainstorm, browser verification, or a red-team review is needed. Because fast models sometimes take shortcuts or lose track of lifecycle state, a tiny 128-token decision critic steps in only on fuzzy judgments: risky triage shortcuts, approval replies, direct vs. subagent execution choice, custom/piped test outputs and headless browser smoke checks, ambiguous UI files, ambiguous review verdicts, premature finish/merge prompts, and mid-task interrupts or pivots.
+Before editing code, Pi calls `workflow_decision` to declare the task type, test command, and whether brainstorm, browser verification, or a red-team review is needed. Because fast models sometimes take shortcuts or lose track of lifecycle state, a tiny decision critic steps in on fuzzy judgments: risky triage shortcuts, approval replies, direct vs. subagent execution choice (biasing overlapping-file plans toward Direct mode for KV-cache reuse), TDD & real test completion across direct and `implementer` traces, custom/piped test outputs and headless browser smoke checks, ambiguous UI files, ambiguous review verdicts, premature finish/merge prompts, and mid-task interrupts or pivots.
 
 During `./install.sh`, the setup wizard asks which decision model to use (you can pass your own `<provider>/<model-id>`, pick `auto-free` or `active`, or turn it `off`). Settings are saved to `~/.pi/agent/workflow-gate.json`:
 
@@ -61,8 +61,8 @@ During `./install.sh`, the setup wizard asks which decision model to use (you ca
 ```
 
 - **`criticMode`:**
-  - `"shortcuts-only"` *(default)* — only runs on fuzzy boundaries (triage shortcuts, approvals, execution strategy, custom/piped tests, ambiguous UI files/reviews, premature exits, and mid-task interrupts/pivots).
-  - `"always"` — also judges every conservative triage decision.
+  - `"shortcuts-only"` *(default)* — runs on fuzzy boundaries and skips clean deterministic paths (e.g., conservative triage decisions and clean Red→Green TDD traces cost 0 extra judge calls).
+  - `"always"` — also judges every conservative triage decision and every production-code test verification trace.
   - `"off"` — disables LLM judging completely (keeps manifest discovery, deterministic exit/branch/scope-drift gates, and interactive prompts).
 - **`criticModel`:**
   - `"auto-free"` *(default)* — uses OpenRouter's free tier (`openrouter/free` → `google/gemma-4-26b-a4b-it:free` → `scaledown/toolcall-fast:free`, $0) via Pi's OpenRouter auth, `OPENROUTER_API_KEY`, or a standalone key entered during `./install.sh` (saved with `0600` permissions in `~/.pi/agent/workflow-gate.json`). Falls back to your active session model if no OpenRouter key is configured.
@@ -83,14 +83,13 @@ You can also change this live inside Pi without editing JSON:
 - **Pi packages (`pi install`):**
   - `pi-superpowers-plus` (workflow skills, `plan_tracker`, `subagent`; built-in `workflow-monitor.ts` disabled in favor of our local gate)
   - `context-mode` (indexes large logs and fetched pages locally via SQLite FTS5)
-  - `graphify-pi` (per-repo codebase graph)
   - `@dietrichgebert/ponytail` (minimal-diff mode set to `full`, plus `/ponytail-review` and `/ponytail-audit`)
   - `pi-chrome-dev-tools` (Chrome/Playwright debugging tools)
   - `@insaidermobile-ux/pi-security-review` (`/security-review` diff or whole-repo security audit)
   - `pi-web-access` (`web_search` routed to `degoog`, `fetch_content`, `source_check`)
 - **Universal skills (`~/.agents/skills/`):** `impeccable` (UI craft, loaded on frontend tasks) and `deep-research` (paired with `~/.pi/agent/skills/research-bridge/`).
-- **Local extensions (`~/.pi/agent/extensions/`):** `workflow-gate.ts` (with `lib/repo-profile.ts` and `lib/decision-judge.ts`) and `lazy-browser-tools.ts`.
-- **Subagents (`~/.pi/agent/agents/`):** `implementer`, `spec-reviewer`, `code-reviewer`, `red-team`, `researcher`, `worker`. All inherit your configured `defaultModel`.
+- **Local extensions (`~/.pi/agent/extensions/`):** `workflow-gate.ts` (with `lib/repo-profile.ts`, `lib/decision-judge.ts`, `lib/tdd-trace.ts`), `hashline-edit.ts`, `worktree-helper.ts`, and `lazy-browser-tools.ts`.
+- **Subagents (`~/.pi/agent/agents/`):** `implementer`, `spec-reviewer`, `code-reviewer`, `red-team`, `researcher`, `worker` (all include `ctx_search` and inherit your configured `defaultModel`).
 - **Local search (`~/.pi/agent/degoog/`):** Docker/Podman Compose stack (`degoog`, Postgres 17, Byparr, Browserless Chromium, Camoufox) auto-bootstrapped via `bootstrap-degoog.mjs` with all 3 local transports wired and all 29 zero-key official engines + autocomplete/plugins/shortcuts enabled out of the box (`grep '^DEGOOG_SETTINGS_PASSWORDS=' ~/.pi/agent/degoog/.env` for the Settings password).
 
 ## Commands
@@ -104,11 +103,19 @@ You can also change this live inside Pi without editing JSON:
 | `/workflow-critic [shortcuts-only\|always\|off\|status\|model <id>]` | Check or change the decision critic |
 | `/workflow-profile [show\|clear]` | Inspect or clear cached test/UI facts for the current repo |
 | `/browser-tools [on\|off\|status]` | Toggle Chrome DevTools manually |
-| `/graphify [. \| update . \| query ...]` | Build, refresh, or query a repo's code graph |
+| `/hashline [on\|off\|status]` | Toggle content-hash line-anchor editing |
+| `/worktree [on\|off\|status]` | Toggle `git_worktree` isolation helper |
 | `/ponytail [lite\|full\|ultra\|off]` | Change minimal-diff intensity (default: `full`) |
 | `/ponytail-review` / `/ponytail-audit` | Review current diff or whole repo for bloat and bugs |
 | `/security-review [full\|cancel]` | Run multi-agent security audit |
 | `/skill:deep-research` / `/skill:impeccable` | Force-load research or UI design skills |
+
+## Optional Token & Speed Tuning (User-Side)
+
+`install.sh` never overwrites your model, compaction, or per-role thinking settings. On 1M-context fast models (e.g., `deepseek-v4.1-flash`), two optional tweaks in your own `~/.pi/agent/` cut long-session cached-token volume and reviewer latency without lowering quality on core coding or `red-team` passes:
+
+1. **Keep active compaction context around ~120k–140k (`~/.pi/agent/settings.json`):** For a 1,000,000-token context window, setting `compaction.modelOverrides["<provider>/<model>"].reserveTokens` to `860000` (with `keepRecentTokens: 24576`) prevents main context from ballooning to 300k+ and shrinks idle cache-miss blasts.
+2. **Lower thinking effort on lightweight checklist reviewers (`~/.pi/agent/agents/spec-reviewer.md`):** Pin `model: <provider>/<model>:medium` (or `:low`) in `spec-reviewer.md` frontmatter while keeping `high` on the orchestrator, `implementer`, and `red-team`. `./install.sh --upgrade` preserves your pinned `model:` and any custom `tools:` automatically.
 
 ## Health Check
 
@@ -121,7 +128,7 @@ You can also change this live inside Pi without editing JSON:
 
 ## Updating
 
-`pi-stack` injects its operating contract at runtime from `~/.pi/agent/pi-stack/SYSTEM_CONTRACT.md` (via `workflow-gate.ts`'s `before_agent_start` hook) — leaving `~/.pi/agent/AGENTS.md` and `~/.pi/agent/APPEND_SYSTEM.md` 100% yours. Fresh `./install.sh` backs up and clears conflicting global prompts for a clean environment; `./install.sh --upgrade` updates `pi-stack` in place while preserving your `AGENTS.md`, `APPEND_SYSTEM.md`, ponytail config, pinned subagent `model:` lines, custom subagents, `workflow-gate.json`, and `web-search.json` customizations.
+`pi-stack` injects its operating contract at runtime from `~/.pi/agent/pi-stack/SYSTEM_CONTRACT.md` (via `workflow-gate.ts`'s `before_agent_start` hook) — leaving `~/.pi/agent/AGENTS.md` and `~/.pi/agent/APPEND_SYSTEM.md` 100% yours. Fresh `./install.sh` backs up and clears conflicting global prompts for a clean environment; `./install.sh --upgrade` updates `pi-stack` in place while preserving your `AGENTS.md`, `APPEND_SYSTEM.md`, ponytail config, pinned subagent `model:` and custom `tools:`, custom subagents, `workflow-gate.json`, and `web-search.json` customizations (and strips deprecated `npm:graphify-pi` from `settings.json`).
 
 ```bash
 # Update pi-stack contract, extensions, subagents, and local degoog transports/engines:
@@ -129,7 +136,6 @@ git pull origin main && ./install.sh --upgrade
 # Update upstream tools:
 pi update --all
 npx skills update -g
-uv tool upgrade graphifyy
 # If running local degoog:
 cd ~/.pi/agent/degoog && docker compose pull && docker compose up -d --build
 ```
@@ -146,5 +152,5 @@ cd ~/.pi/agent/degoog && docker compose pull && docker compose up -d --build
 ```bash
 ./restore.sh          # restore your original baseline configs
 ./restore.sh --latest # restore the most recent run snapshot instead
-./restore.sh --full   # also uninstall added packages, skills, graphifyy, workflow-gate data, and local degoog
+./restore.sh --full   # also uninstall added packages, skills, workflow-gate data, and local degoog
 ```

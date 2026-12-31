@@ -1,4 +1,4 @@
-import { execFileSync, execSync } from "node:child_process";
+import { execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -30,6 +30,7 @@ import {
   judgePostPassEditNeedsReview,
   judgeReviewVerdict,
   judgeTaskTransition,
+  judgeTddAndTestCompletion,
   judgeTriageDecision,
   judgeUiFile,
   judgeUserApprovalIntent,
@@ -41,6 +42,16 @@ import {
   type DecisionJudgeConfig,
   type TriageDecisionInput,
 } from "./lib/decision-judge.ts";
+import {
+  classifyMutationKind,
+  extractSubagentExecutionTrace,
+  formatTddTraceSummary,
+  hasCleanDeterministicRedGreen,
+  hasPassingTestAfterLastProdEdit,
+  pushBoundedTraceEvent,
+  sanitizeTraceTail,
+  type TddTraceEvent,
+} from "./lib/tdd-trace.ts";
 
 export const PHASES = ["brainstorm", "plan", "execute", "verify", "review", "finish"] as const;
 export type Phase = (typeof PHASES)[number];
@@ -51,6 +62,13 @@ export interface TriageRecord extends TriageDecisionInput {
   decidedAt: string;
   judgeModel?: string;
   judgeReason?: string;
+}
+
+export interface PendingTddRemediation {
+  source: string;
+  reason: string;
+  remediation?: string;
+  files: string[];
 }
 
 export interface WorkflowGateState {
@@ -72,6 +90,11 @@ export interface WorkflowGateState {
   redRunObserved: boolean;
   tddWarned: boolean;
   tddOverride?: boolean;
+  tddTrace: TddTraceEvent[];
+  lastAuditedDirectTraceLen?: number;
+  pendingTddRemediation?: PendingTddRemediation;
+  executionMode?: "subagent" | "direct";
+  pendingPhaseBriefing?: string;
   skillGateOverride?: boolean;
   multiFileApproved?: boolean;
   branchWarned: boolean;
@@ -107,6 +130,7 @@ export type ReadinessGapKind =
   | "incomplete_tasks"
   | "unverified_tests"
   | "unverified_ui"
+  | "tdd_remediation"
   | "red_team_rerun"
   | "review_required";
 
@@ -191,44 +215,6 @@ export function classifySkillStage(skillName: string): "pre_implement" | "post_i
   return phase && POST_IMPLEMENT_SKILL_PHASES.has(phase) ? "post_implement" : "pre_implement";
 }
 
-export function ensureUntrackedGraphifyExcluded(cwd: string): boolean {
-  const graphifyDir = path.join(cwd, "graphify-out");
-  if (!fs.existsSync(graphifyDir)) return false;
-  try {
-    const rawCommon = execFileSync("git", ["rev-parse", "--git-common-dir"], {
-      cwd,
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    if (!rawCommon) return false;
-    const tracked = execFileSync("git", ["ls-files", "--", "graphify-out"], {
-      cwd,
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    if (tracked.length > 0) return false;
-
-    const commonDir = path.isAbsolute(rawCommon) ? rawCommon : path.resolve(cwd, rawCommon);
-    const infoDir = path.join(commonDir, "info");
-    const excludePath = path.join(infoDir, "exclude");
-    const existing = fs.existsSync(excludePath) ? fs.readFileSync(excludePath, "utf-8") : "";
-    const hasEntry = existing
-      .split(/\r?\n/)
-      .some((line) => {
-        const trimmed = line.trim();
-        return trimmed === "graphify-out" || trimmed === "graphify-out/" || trimmed === "/graphify-out/";
-      });
-    if (hasEntry) return false;
-
-    fs.mkdirSync(infoDir, { recursive: true });
-    const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
-    fs.appendFileSync(excludePath, `${prefix}graphify-out/\n`, "utf-8");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 const REVIEWER_AGENTS = new Set(["red-team", "code-reviewer", "spec-reviewer"]);
 
 // Universal baseline test runner patterns (supplemented dynamically by Layer 1 manifest discovery,
@@ -310,6 +296,7 @@ export function createInitialState(sessionId?: string): WorkflowGateState {
     redRunObserved: false,
     tddWarned: false,
     tddOverride: false,
+    tddTrace: [],
     skillGateOverride: false,
     multiFileApproved: false,
     branchWarned: false,
@@ -489,6 +476,48 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
   if (typeof obj.lastReviewSource === "string") base.lastReviewSource = obj.lastReviewSource.slice(0, 120);
   if (typeof obj.lastExitPromptSignature === "string" && obj.lastExitPromptSignature.trim()) {
     base.lastExitPromptSignature = obj.lastExitPromptSignature.slice(0, 160);
+  }
+  if (obj.executionMode === "subagent" || obj.executionMode === "direct") {
+    base.executionMode = obj.executionMode;
+  }
+  if (typeof obj.pendingPhaseBriefing === "string" && obj.pendingPhaseBriefing.trim()) {
+    base.pendingPhaseBriefing = obj.pendingPhaseBriefing.slice(0, 2400);
+  }
+  if (
+    typeof obj.lastAuditedDirectTraceLen === "number" &&
+    Number.isInteger(obj.lastAuditedDirectTraceLen) &&
+    obj.lastAuditedDirectTraceLen >= 0
+  ) {
+    base.lastAuditedDirectTraceLen = obj.lastAuditedDirectTraceLen;
+  }
+  if (Array.isArray(obj.tddTrace)) {
+    const validKinds = new Set(["edit_test", "edit_prod", "edit_config", "bash_test", "bash_other"]);
+    for (const item of obj.tddTrace.slice(-40)) {
+      if (item && typeof item === "object" && validKinds.has(String((item as any).kind)) && typeof (item as any).target === "string") {
+        base.tddTrace.push({
+          kind: (item as any).kind,
+          target: String((item as any).target).slice(0, 200),
+          ...(typeof (item as any).exitCode === "number" ? { exitCode: (item as any).exitCode } : {}),
+          ...(typeof (item as any).passed === "boolean" ? { passed: (item as any).passed } : {}),
+          ...(typeof (item as any).outputTail === "string" ? { outputTail: String((item as any).outputTail).slice(0, 240) } : {}),
+        });
+      }
+    }
+  }
+  if (obj.pendingTddRemediation && typeof obj.pendingTddRemediation === "object" && !Array.isArray(obj.pendingTddRemediation)) {
+    const rem = obj.pendingTddRemediation as Record<string, unknown>;
+    if (typeof rem.reason === "string" && rem.reason.trim()) {
+      base.pendingTddRemediation = {
+        source: typeof rem.source === "string" ? rem.source.slice(0, 80) : "tdd-judge",
+        reason: rem.reason.trim().slice(0, 240),
+        ...(typeof rem.remediation === "string" && rem.remediation.trim()
+          ? { remediation: rem.remediation.trim().slice(0, 240) }
+          : {}),
+        files: Array.isArray(rem.files)
+          ? rem.files.filter((x): x is string => typeof x === "string").slice(0, 20)
+          : [],
+      };
+    }
   }
 
   return base;
@@ -806,7 +835,6 @@ export function isPureDocOrAsset(relPath: string): boolean {
   if (
     lower.startsWith("docs/") ||
     lower.startsWith(".pi/") ||
-    lower.startsWith("graphify-out/") ||
     lower.startsWith("node_modules/")
   ) {
     return true;
@@ -824,7 +852,7 @@ export function isPureDocOrAsset(relPath: string): boolean {
 
 export function isConfigFile(relPath: string): boolean {
   const lower = relPath.toLowerCase();
-  if (lower.startsWith(".pi/") || lower.startsWith("docs/") || lower.startsWith("graphify-out/")) {
+  if (lower.startsWith(".pi/") || lower.startsWith("docs/")) {
     return false;
   }
   const base = path.basename(lower);
@@ -1806,8 +1834,11 @@ export class WorkflowGate {
 
   applyApprovalIntent(
     intent: ApprovalIntent,
-    _executionMode?: "subagent" | "direct" | "unspecified",
+    executionMode?: "subagent" | "direct" | "unspecified",
   ): boolean {
+    if (executionMode === "subagent" || executionMode === "direct") {
+      this.state.executionMode = executionMode;
+    }
     if (intent === "approve_plan") {
       this.state.brainstormApproved = true;
       this.state.planApproved = true;
@@ -1963,6 +1994,18 @@ export class WorkflowGate {
       });
     }
 
+    if (this.state.pendingTddRemediation) {
+      gaps.push({
+        kind: "tdd_remediation",
+        label: `test/TDD gap flagged (${this.state.pendingTddRemediation.reason.slice(0, 70)})`,
+        actionHint:
+          this.state.pendingTddRemediation.remediation ||
+          "Add/run covering tests for the modified production code and observe them pass.",
+        blockingForCommit: false,
+        blockingForIntegration: true,
+      });
+    }
+
     const needsReview = this.state.triage
       ? this.state.triage.needsRedTeam
       : this.state.phases.brainstorm !== "pending" || this.state.phases.plan !== "pending";
@@ -2103,12 +2146,15 @@ export class WorkflowGate {
     if (codeFile && isTestFile(rel)) {
       this.state.testFileTouched = true;
       this.state.codeEdited = true;
+      pushBoundedTraceEvent(this.state.tddTrace, { kind: "edit_test", target: rel });
+      this.state.lastAuditedDirectTraceLen = undefined;
       this.invalidatePostExecutePhases();
       return { changed: true, warnings };
     }
 
     if (configFile) {
       this.state.codeEdited = true;
+      pushBoundedTraceEvent(this.state.tddTrace, { kind: "edit_config", target: rel });
       this.invalidatePostExecutePhases();
       return { changed: true, warnings };
     }
@@ -2117,6 +2163,16 @@ export class WorkflowGate {
     this.state.codeEdited = true;
     if (!this.state.editedSourceFiles.includes(rel)) {
       this.state.editedSourceFiles.push(rel);
+    }
+    const mutKind = classifyMutationKind(rel, {
+      isCodeFile,
+      isTestFile,
+      isPureStylingOrMarkup,
+      isConfigFile,
+    });
+    if (mutKind) {
+      pushBoundedTraceEvent(this.state.tddTrace, { kind: mutKind, target: rel });
+      this.state.lastAuditedDirectTraceLen = undefined;
     }
 
     let ambiguousUiCandidate: string | undefined;
@@ -2180,9 +2236,19 @@ export class WorkflowGate {
     return { changed: true, warnings, ambiguousUiCandidate };
   }
 
-  syncDerivedPhases(): void {
-    // Reconcile phase strip with evidence flags so verify/review never sit "pending" behind a completed later phase
-    if (!this.hasIncompletePlanTasks() && this.state.verified && this.state.phases.verify === "pending") {
+  syncDerivedPhases(opts?: { chromeAvailable?: boolean }): void {
+    // Reconcile phase strip with evidence flags so verify/review never sit "pending" behind a completed later phase,
+    // and never mark verify complete while UI verification or TDD remediation is still pending!
+    const chromeAvailable = opts?.chromeAvailable !== false;
+    const needsUi = this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
+    const uiReady = !needsUi || !chromeAvailable || this.state.browserVerified;
+    if (
+      !this.hasIncompletePlanTasks() &&
+      this.state.verified &&
+      uiReady &&
+      !this.state.pendingTddRemediation &&
+      this.state.phases.verify !== "complete"
+    ) {
       if (this.state.phases.execute === "active") {
         this.state.phases.execute = "complete";
       }
@@ -2195,7 +2261,7 @@ export class WorkflowGate {
       }
     }
     if (this.state.phases.finish === "complete") {
-      if (this.state.verified && this.state.phases.verify !== "complete") {
+      if (this.state.verified && uiReady && this.state.phases.verify !== "complete") {
         this.state.phases.verify = "complete";
       }
       if (this.state.reviewed && this.state.phases.review !== "complete") {
@@ -2207,7 +2273,7 @@ export class WorkflowGate {
   onPlanTracker(
     input: Record<string, unknown>,
     isError: boolean,
-  ): { changed: boolean; warning?: string } {
+  ): { changed: boolean; warning?: string; enteredVerify?: boolean } {
     if (isError) return { changed: false };
     const action = String(input.action ?? "");
     if (action === "init") {
@@ -2220,7 +2286,18 @@ export class WorkflowGate {
         this.state.phases.execute = "active";
         this.state.currentPhase = "execute";
       }
-      return { changed: this.advanceForward("execute", false) || tasks.length > 0 };
+      const metaTasks = tasks
+        .map((t) => (typeof t === "string" ? t : typeof (t as any)?.title === "string" ? (t as any).title : ""))
+        .filter((title) =>
+          /\b(?:red[- ]?team|final\s+(?:review|verification)|finishing[- ]a[- ]development[- ]branch|merge\s+(?:the\s+)?(?:branch|pr)|open\s+(?:a\s+)?pr)\b/i.test(
+            title,
+          ),
+        );
+      const warning =
+        metaTasks.length > 0
+          ? `⚠️ WORKFLOW GATE [PLAN TRACKER SCOPE]: Detected post-execute phase task(s) in plan_tracker (${metaTasks.slice(0, 2).join("; ")}). Keep plan_tracker for implementation tasks only — verify, review, and finish open automatically in their own phases once all implementation tasks complete.`
+          : undefined;
+      return { changed: this.advanceForward("execute", false) || tasks.length > 0, warning };
     }
     if (action === "update") {
       const idx = input.index;
@@ -2228,6 +2305,7 @@ export class WorkflowGate {
       if (this.state.planTotalTasks > 0 && idx >= this.state.planTotalTasks) return { changed: false };
 
       const status = String(input.status ?? "");
+      const wasIncomplete = this.hasIncompletePlanTasks();
       const set = new Set(this.state.planCompletedIndices);
       if (status === "complete") {
         set.add(idx);
@@ -2236,12 +2314,17 @@ export class WorkflowGate {
       }
       this.state.planCompletedIndices = [...set].sort((a, b) => a - b);
 
+      let enteredVerify = false;
       if (
         this.state.planTotalTasks > 0 &&
         this.state.planCompletedIndices.length >= this.state.planTotalTasks &&
         this.state.phases.execute === "active"
       ) {
         this.state.phases.execute = "complete";
+        if (wasIncomplete) {
+          enteredVerify = true;
+          this.advanceForward("verify", false);
+        }
       }
       this.syncDerivedPhases();
       let warning: string | undefined;
@@ -2254,7 +2337,7 @@ export class WorkflowGate {
         const cmd = this.state.triage?.testCommand || "your test/verification suite";
         warning = `⚠️ WORKFLOW GATE [TASK UNVERIFIED]: Marked task #${idx} complete while code edits remain unverified. Just like subagent mode, run \`${cmd}\` and exercise the modified behavior before advancing.`;
       }
-      return { changed: true, warning };
+      return { changed: true, warning, enteredVerify };
     }
     return { changed: false };
   }
@@ -2313,15 +2396,24 @@ export class WorkflowGate {
     this.state.lastTestCommand = sanitizeCommandSummary(command);
     this.state.verified = true;
     this.state.lastTestFailed = false;
+    pushBoundedTraceEvent(this.state.tddTrace, {
+      kind: "bash_test",
+      target: this.state.lastTestCommand,
+      exitCode: 0,
+      passed: true,
+    });
     if (opts?.verifiedBrowserUi) {
       this.state.browserVerified = true;
     }
-    if (!this.hasIncompletePlanTasks()) {
+    const chromeAvailable = opts?.chromeAvailable !== false;
+    const needsUi = this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
+    const uiReady = !needsUi || !chromeAvailable || this.state.browserVerified;
+    if (!this.hasIncompletePlanTasks() && uiReady && !this.state.pendingTddRemediation) {
       this.advanceForward("verify", true);
     }
     this.restoreUneditedRedTeamPass();
-    this.syncDerivedPhases();
-    return { changed: true, warnings: this.buildPostVerifyNudges(opts?.chromeAvailable !== false) };
+    this.syncDerivedPhases({ chromeAvailable });
+    return { changed: true, warnings: this.buildPostVerifyNudges(chromeAvailable) };
   }
 
   onBashResult(
@@ -2336,15 +2428,18 @@ export class WorkflowGate {
     warnings: string[];
     needsCustomTestJudge?: boolean;
     needsAmbiguousTestJudge?: boolean;
+    shouldAuditDirectTdd?: boolean;
   } {
     const warnings: string[] = [];
     let changed = false;
     let needsAmbiguousTestJudge = false;
+    let shouldAuditDirectTdd = false;
 
     const knownBrowserCmds = opts?.extraKnownBrowserCommands || [];
     const recognizedBrowserE2e = isBrowserE2eCommand(command, knownBrowserCmds);
     const recognizedTest = recognizedBrowserE2e || isTestCommand(command, extraKnownCommands);
     const hasFallbackChain = hasUnquotedOrFallback(command);
+    const chromeAvailable = opts?.chromeAvailable !== false;
     if (recognizedTest && !hasFallbackChain) {
       this.state.testRunSeen = true;
       this.state.lastTestCommand = sanitizeCommandSummary(command);
@@ -2354,18 +2449,33 @@ export class WorkflowGate {
         exitCode,
         isExitCodeAuthoritative(command),
       );
+      pushBoundedTraceEvent(this.state.tddTrace, {
+        kind: "bash_test",
+        target: this.state.lastTestCommand,
+        exitCode,
+        passed: outcome === "pass" ? true : outcome === "fail" ? false : undefined,
+        outputTail: sanitizeTraceTail(output, 220),
+      });
       if (outcome === "pass") {
         this.state.verified = true;
         this.state.lastTestFailed = false;
         if (recognizedBrowserE2e) {
           this.state.browserVerified = true;
         }
-        if (!this.hasIncompletePlanTasks()) {
+        if (
+          this.state.tddTrace.some((e) => e.kind === "edit_prod") &&
+          this.state.triage?.verifyMethod !== "none_docs"
+        ) {
+          shouldAuditDirectTdd = true;
+        }
+        const needsUi = this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
+        const uiReady = !needsUi || !chromeAvailable || this.state.browserVerified;
+        if (!this.hasIncompletePlanTasks() && uiReady && !this.state.pendingTddRemediation) {
           this.advanceForward("verify", true);
         }
         this.restoreUneditedRedTeamPass();
-        this.syncDerivedPhases();
-        warnings.push(...this.buildPostVerifyNudges(opts?.chromeAvailable !== false));
+        this.syncDerivedPhases({ chromeAvailable });
+        warnings.push(...this.buildPostVerifyNudges(chromeAvailable));
       } else if (outcome === "ambiguous") {
         // Piped/truncated test command exited 0 with zero failure patterns -> do NOT falsely mark tests:FAIL;
         // let the atomic Micro-Critic inspect the output tail!
@@ -2437,7 +2547,7 @@ export class WorkflowGate {
       !isNoOpCommand(command) &&
       !isRepoFileWriteBash(command);
 
-    return { changed, warnings, needsCustomTestJudge, needsAmbiguousTestJudge };
+    return { changed, warnings, needsCustomTestJudge, needsAmbiguousTestJudge, shouldAuditDirectTdd };
   }
 
   onBrowserToolResult(
@@ -2445,7 +2555,7 @@ export class WorkflowGate {
     isError: boolean,
     outputText = "",
     repoProfile?: RepoProfile,
-  ): { changed: boolean; warning?: string } {
+  ): { changed: boolean; warning?: string; verifyNowComplete?: boolean } {
     if (isError) return { changed: false };
     let changed = false;
 
@@ -2527,9 +2637,19 @@ export class WorkflowGate {
         !hasAutomatedTests
       ) {
         this.state.verified = true;
-        this.advanceForward("verify", true);
       }
-      return { changed };
+      let verifyNowComplete = false;
+      if (
+        this.state.verified &&
+        !this.hasIncompletePlanTasks() &&
+        !this.state.pendingTddRemediation
+      ) {
+        const wasComplete = this.state.phases.verify === "complete";
+        this.advanceForward("verify", true);
+        this.syncDerivedPhases({ chromeAvailable: true });
+        verifyNowComplete = !wasComplete && this.state.phases.verify === "complete";
+      }
+      return { changed, verifyNowComplete };
     }
     return { changed };
   }
@@ -2700,6 +2820,13 @@ export class WorkflowGate {
       return {
         gate: "ui",
         reason: `⚠️ WORKFLOW GATE [UI VERIFY REQUIRED]: Blocked \`${gateAction}\` without browser UI verification. ${uiGap.actionHint}`,
+      };
+    }
+    const tddGap = readiness.gaps.find((g) => g.kind === "tdd_remediation");
+    if (tddGap) {
+      return {
+        gate: "verify",
+        reason: `⚠️ WORKFLOW GATE [TEST/TDD REMEDIATION REQUIRED]: Blocked \`${gateAction}\` because ${tddGap.label}. ${tddGap.actionHint}`,
       };
     }
     const reviewGap = readiness.gaps.find(
@@ -3109,27 +3236,53 @@ export class WorkflowGate {
         if (branchCheck) return branchCheck;
       }
 
-      // Verify-Before-Red-Team Gate: never burn a 2-minute red-team audit on untested/broken code!
-      if (requested.includes("red-team") && this.state.codeEdited) {
-        const verifyNeeded = this.state.triage?.verifyMethod !== "none_docs";
-        if (verifyNeeded && !this.state.verified) {
-          const cmd =
-            this.state.triage?.testCommand ||
-            opts?.repoProfile?.discoveredTestCommands?.[0] ||
-            "your test/verification suite";
+      // Review-Phase-Only Red-Team Gate: red-team is strictly a `review` phase auditor!
+      // Block while awaiting design/plan approval, while plan_tracker tasks remain incomplete,
+      // while TDD/test remediation is unresolved, or while tests/UI are unverified.
+      if (requested.includes("red-team")) {
+        if (this.isAwaitingApproval()) {
           return {
-            gate: "red_team_order",
-            reason:
-              `⚠️ WORKFLOW GATE [VERIFY BEFORE RED-TEAM]: Blocked dispatching \`red-team\` while edits are unverified. Run \`${cmd}\` (and exercise your changed code path) first so red-team audits working code instead of catching basic syntax/NameError crashes.`,
+            gate: "approval",
+            reason: this.approvalBlockReason("subagent(red-team)", opts?.repoContract),
           };
         }
-        const needsUi = this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
-        if (needsUi && opts?.chromeAvailable !== false && !this.state.browserVerified) {
+        if (this.hasIncompletePlanTasks()) {
+          const done = this.state.planCompletedIndices.length;
+          const total = this.state.planTotalTasks;
           return {
             gate: "red_team_order",
             reason:
-              "⚠️ WORKFLOW GATE [UI VERIFY BEFORE RED-TEAM]: Blocked dispatching `red-team` before browser UI verification. Verify the modified UI surface in Chrome (or a passing headless browser test) first.",
+              `⚠️ WORKFLOW GATE [REVIEW PHASE ONLY]: Blocked dispatching \`red-team\` while \`execute\` still has incomplete plan_tracker tasks (${done}/${total} complete). Finish all implementation tasks, run full verification, and enter the \`review\` phase before dispatching \`red-team\`.`,
           };
+        }
+        if (this.state.pendingTddRemediation) {
+          return {
+            gate: "red_team_order",
+            reason:
+              `⚠️ WORKFLOW GATE [TDD/TEST REMEDIATION REQUIRED]: Blocked dispatching \`red-team\` while a test/TDD gap remains unresolved (${this.state.pendingTddRemediation.reason}). ${this.state.pendingTddRemediation.remediation || "Add/run covering tests and observe them pass first."}`,
+          };
+        }
+        if (this.state.codeEdited) {
+          const verifyNeeded = this.state.triage?.verifyMethod !== "none_docs";
+          if (verifyNeeded && !this.state.verified) {
+            const cmd =
+              this.state.triage?.testCommand ||
+              opts?.repoProfile?.discoveredTestCommands?.[0] ||
+              "your test/verification suite";
+            return {
+              gate: "red_team_order",
+              reason:
+                `⚠️ WORKFLOW GATE [VERIFY BEFORE RED-TEAM]: Blocked dispatching \`red-team\` while edits are unverified. Run \`${cmd}\` (and exercise your changed code path) first so red-team audits working code instead of catching basic syntax/NameError crashes.`,
+            };
+          }
+          const needsUi = this.state.uiEdited || this.state.triage?.needsBrowserVerify === true;
+          if (needsUi && opts?.chromeAvailable !== false && !this.state.browserVerified) {
+            return {
+              gate: "red_team_order",
+              reason:
+                "⚠️ WORKFLOW GATE [UI VERIFY BEFORE RED-TEAM]: Blocked dispatching `red-team` before browser UI verification. Verify the modified UI surface in Chrome (or a passing headless browser test) first.",
+            };
+          }
         }
       }
     }
@@ -3298,7 +3451,6 @@ const SNAPSHOT_SKIP_DIRS = new Set([
   ".next",
   ".nuxt",
   "coverage",
-  "graphify-out",
 ]);
 
 export function snapshotRepoFiles(cwd: string, maxFiles = 2000): Map<string, number> {
@@ -3592,22 +3744,50 @@ function readSnippet(cwd: string, relPath: string, maxLines = 25): string {
   }
 }
 
-export function summarizePlanFile(cwd: string, relPath: string): { summary: string; taskCount: number } {
+export function summarizePlanFile(
+  cwd: string,
+  relPath: string,
+): { summary: string; taskCount: number; overlappingFiles: string[]; uniqueFileCount: number } {
   try {
     const full = path.isAbsolute(relPath) ? relPath : path.resolve(cwd, relPath);
     const txt = fs.readFileSync(full, "utf8");
     const lines = txt.split(/\r?\n/);
     const kept: string[] = [];
     let taskCount = 0;
+    let currentTaskIdx = -1;
+    const fileTaskMap = new Map<string, Set<number>>();
+    const recordTaskFile = (rawPath: string) => {
+      if (currentTaskIdx < 0) return;
+      const cleaned = rawPath
+        .trim()
+        .replace(/^[`"']+|[`"']+$/g, "")
+        .replace(/^\.\//, "")
+        .replace(/:\d+(?:-\d+)?$/, "");
+      if (!cleaned || cleaned.includes(" ") || !/[./]/.test(cleaned)) return;
+      if (!fileTaskMap.has(cleaned)) fileTaskMap.set(cleaned, new Set());
+      fileTaskMap.get(cleaned)!.add(currentTaskIdx);
+    };
+
     for (const line of lines) {
       const trimmed = line.trim();
       if (/^#{1,3}\s+/.test(trimmed)) {
         kept.push(trimmed);
-        if (/^#{2,3}\s+Task\s+\d+/i.test(trimmed)) taskCount += 1;
+        if (/^#{2,3}\s+(?:Task|Step)\s+\d+/i.test(trimmed)) {
+          taskCount += 1;
+          currentTaskIdx = taskCount;
+        }
       } else if (/^\*\*(?:Goal|Architecture|Tech Stack|Files)\*\*/i.test(trimmed)) {
         kept.push(trimmed);
-      } else if (/^-\s+(?:Create|Modify|Test):/i.test(trimmed)) {
+      } else if (/^-\s+(?:Create|Modify|Test|Edit|Update):/i.test(trimmed)) {
         kept.push(trimmed);
+        const afterColon = trimmed.replace(/^-\s+(?:Create|Modify|Test|Edit|Update):\s*/i, "");
+        const backticked = [...afterColon.matchAll(/`([^`]+)`/g)].map((m) => m[1]);
+        if (backticked.length > 0) {
+          for (const f of backticked) recordTaskFile(f);
+        } else {
+          const firstTok = afterColon.split(/[\s,(]+/)[0];
+          if (firstTok) recordTaskFile(firstTok);
+        }
       } else if (/^\d+\.\s+/.test(trimmed) && kept.length < 40) {
         kept.push(trimmed);
       }
@@ -3615,11 +3795,238 @@ export function summarizePlanFile(cwd: string, relPath: string): { summary: stri
     if (taskCount === 0) {
       taskCount = (txt.match(/^#{2,3}\s+(?:Task|Step|Phase)\b/gim) || []).length;
     }
+    const overlappingFiles = [...fileTaskMap.entries()]
+      .filter(([, tasks]) => tasks.size >= 2)
+      .map(([file]) => file)
+      .sort();
     const summary = (kept.length > 0 ? kept.join("\n") : txt).slice(0, 1600);
-    return { summary, taskCount };
+    return {
+      summary,
+      taskCount,
+      overlappingFiles,
+      uniqueFileCount: fileTaskMap.size,
+    };
   } catch {
-    return { summary: "", taskCount: 0 };
+    return { summary: "", taskCount: 0, overlappingFiles: [], uniqueFileCount: 0 };
   }
+}
+
+export function buildPhaseBriefing(
+  phase: Phase,
+  state: WorkflowGateState,
+  opts: {
+    cwd: string;
+    repoProfile?: RepoProfile;
+    repoContract?: RepoContract;
+    currentBranch?: string | null;
+    chromeAvailable?: boolean;
+    chromeInfo?: string;
+    abandonedPriorCodeWarning?: boolean;
+  },
+): string {
+  const t = state.triage;
+  const repoProfile = opts.repoProfile;
+  const repoContract = opts.repoContract ?? repoProfile?.deterministicContract;
+  const lines: string[] = [];
+  const loaded = new Set((state.loadedSkills || []).map((s) => s.toLowerCase()));
+  const installed = repoProfile?.installedSkills || {};
+  const formatSkillIfUnread = (name: string): string | null => {
+    const key = name.toLowerCase();
+    if (loaded.has(key) || !installed[key]) return null;
+    return `\`${key}\` (${installed[key].path})`;
+  };
+
+  if (phase === "brainstorm") {
+    lines.push("ℹ️ WORKFLOW PHASE [BRAINSTORM]: Stay strictly in brainstorming until design approval.");
+    if (opts.abandonedPriorCodeWarning) {
+      lines.push("- Prior task left edits in the working tree — run `git status` before later code edits.");
+    }
+    const skills: string[] = [];
+    const bs = formatSkillIfUnread("brainstorming");
+    if (bs) skills.push(bs);
+    if (t?.needsBrowserVerify) {
+      const imp = formatSkillIfUnread("impeccable");
+      if (imp) skills.push(imp);
+    }
+    for (const ms of repoContract?.mandatorySkills || []) {
+      const item = formatSkillIfUnread(ms);
+      if (item && !skills.includes(item)) skills.push(item);
+    }
+    if (skills.length > 0) {
+      lines.push(`- Read before designing: ${skills.join(", ")}.`);
+    }
+    if (repoContract?.forbidsPlanFilesInRepo) {
+      const extPlansDir = getExternalPlansDir(opts.cwd);
+      const hint = repoContract.planningArtifactHint
+        ? `Track in ${repoContract.planningArtifactHint} per repo AGENTS.md (do NOT write plan files inside the repo). `
+        : "Repo AGENTS.md forbids plan files inside the repo. ";
+      lines.push(
+        `- Ask clarifying/design questions one at a time via \`ask_user\` (recommended option first; never lobby to skip). ${hint}Optionally save scratch design outside repo in \`${extPlansDir}/\` and STOP for user design approval.`,
+      );
+    } else {
+      lines.push(
+        "- Ask clarifying/design questions one at a time via `ask_user` (recommended option first; never lobby to skip), save `docs/plans/<date>-<topic>-design.md`, and STOP for user design approval.",
+      );
+    }
+    if (opts.chromeInfo) lines.push(`- ${opts.chromeInfo}`);
+    return lines.join("\n");
+  }
+
+  if (phase === "plan") {
+    lines.push("ℹ️ WORKFLOW PHASE [PLAN]: Design approved — write a concise implementation plan and stop for plan approval.");
+    const wp = formatSkillIfUnread("writing-plans");
+    if (wp) lines.push(`- Read first: ${wp}.`);
+    lines.push(
+      "- **Concise Plan Override (supersedes writing-plans 'Complete code in plan'):** Keep the plan ~150–300 lines with exact file paths, symbol signatures, edge cases, TDD tests, and verification commands — do NOT paste full file implementations.",
+    );
+    lines.push(
+      "- List **implementation tasks only** (do not include post-implementation verification or review phases as plan tasks).",
+    );
+    if (repoContract?.forbidsPlanFilesInRepo) {
+      const extPlansDir = getExternalPlansDir(opts.cwd);
+      lines.push(
+        `- Save the plan externally in \`${extPlansDir}/\` (or present it per repo AGENTS.md — never inside the repo) and STOP for user approval.`,
+      );
+    } else {
+      lines.push("- Save `docs/plans/<date>-<topic>-plan.md` and STOP for user plan approval before editing code.");
+    }
+    return lines.join("\n");
+  }
+
+  if (phase === "execute") {
+    const modeLabel = state.executionMode ? ` (${state.executionMode} mode)` : "";
+    lines.push(`ℹ️ WORKFLOW PHASE [EXECUTE${modeLabel}]: Implement planned changes with honest per-task TDD & verification.`);
+    if (opts.abandonedPriorCodeWarning) {
+      lines.push("- Prior task left edits in the working tree — run `git status` first so unrelated edits do not mix.");
+    }
+    // Pre-implement required skills only
+    const preSkills: string[] = [];
+    for (const ms of repoContract?.mandatorySkills || []) {
+      const item = formatSkillIfUnread(ms);
+      if (item) preSkills.push(item);
+    }
+    if (t?.kind === "bugfix") {
+      const sd = formatSkillIfUnread("systematic-debugging");
+      if (sd && !preSkills.includes(sd)) preSkills.push(sd);
+    }
+    if ((t?.needsBrowserVerify || state.uiEdited) && t?.kind !== "trivial_fix") {
+      const imp = formatSkillIfUnread("impeccable");
+      if (imp && !preSkills.includes(imp)) preSkills.push(imp);
+    }
+    const hasAutoTests = Boolean(
+      t?.testCommand ||
+        t?.verifyMethod === "tests" ||
+        (repoProfile?.hasTestFiles && (repoProfile?.discoveredTestCommands?.length || 0) > 0),
+    );
+    if (
+      (t?.kind === "feature" || t?.kind === "bugfix" || t?.kind === "refactor") &&
+      t?.verifyMethod !== "none_docs" &&
+      hasAutoTests &&
+      !repoContract?.forbidsUnsolicitedTests
+    ) {
+      const tdd = formatSkillIfUnread("test-driven-development");
+      if (tdd && !preSkills.includes(tdd)) preSkills.push(tdd);
+    }
+    if (preSkills.length > 0) {
+      lines.push(`- Read before editing code: ${preSkills.join(", ")}.`);
+    }
+
+    // Git branch hygiene (only when brainstorm workflow is active)
+    if (t?.needsBrainstorm) {
+      const curBranch = opts.currentBranch;
+      const protectedSet = new Set(["main", "master", ...(repoProfile?.defaultBranch ? [repoProfile.defaultBranch] : [])]);
+      if (repoContract?.forbidsCommits) {
+        lines.push("- Repo AGENTS.md forbids git commits unless explicitly asked — honor that rule; still isolate feature work on a feature branch if in a git repo.");
+      } else if (curBranch === null) {
+        lines.push('- Git hygiene (ENFORCED): Initialize git on a feature branch before editing (`git init -b main && git add docs/ && git commit -m "docs: design and plan" && git checkout -b feat/<topic>`), then commit atomically per task.');
+      } else if (curBranch && protectedSet.has(curBranch)) {
+        lines.push(`- Git hygiene (ENFORCED): Currently on protected branch \`${curBranch}\` — create a feature branch (\`git checkout -b feat/<topic>\`) or worktree (\`/skill:using-git-worktrees\`) before editing code.`);
+      }
+    }
+
+    if (repoContract?.forbidsUnsolicitedTests) {
+      lines.push("- Repo AGENTS.md forbids adding unsolicited test files — run the existing test suite as baseline & regression check, plus exercise the modified behavior directly.");
+    } else if (t?.verifyMethod !== "none_docs") {
+      lines.push("- **TDD & Verification Parity:** Follow Red→Green TDD (failing test first for new behavior/bugfixes, covering tests before & after for refactors) and run the test command via native `bash` after every task.");
+    }
+
+    if (t?.testCommand) {
+      lines.push(`- Verification command: \`${t.testCommand}\` (run via native \`bash\`).`);
+    } else if (repoProfile?.discoveredTestCommands?.length && t?.verifyMethod === "tests") {
+      lines.push(`- Auto-discovered test commands: ${repoProfile.discoveredTestCommands.slice(0, 4).join(", ")}.`);
+    }
+    if (opts.chromeInfo) lines.push(`- ${opts.chromeInfo}`);
+
+    if (state.artifacts.plan || t?.needsBrainstorm) {
+      lines.push("- Track **implementation tasks only** in `plan_tracker` (requires `index` on `update`).");
+    }
+    if (state.executionMode === "subagent" || (!state.executionMode && state.artifacts.plan)) {
+      const projAgents =
+        repoProfile && repoProfile.projectAgents.length > 0
+          ? ` Project-local agents in \`.pi/agents/\`: ${repoProfile.projectAgents.map((a) => `\`${a.name}\``).join(", ")} (pass \`agentScope: "both"\`).`
+          : "";
+      lines.push(
+        `- **Subagent Lean Review Override (supersedes subagent-driven-development):** Pass full task text, exact paths, TDD expectations, and \`cwd\` to \`implementer\`. For per-task review, run **lightweight \`spec-reviewer\` ONLY** (skip redundant per-task \`code-reviewer\` loops; milestone review runs after verification). Use \`git_worktree\` + parallel subagents only for genuinely disjoint modules.${projAgents}`,
+      );
+    } else if (repoProfile && repoProfile.projectAgents.length > 0) {
+      lines.push(
+        `- Project-local agents in \`.pi/agents/\`: ${repoProfile.projectAgents.map((a) => `\`${a.name}\``).join(", ")} (pass \`agentScope: "both"\` if invoking them).`,
+      );
+    }
+    return lines.join("\n");
+  }
+
+  if (phase === "verify") {
+    lines.push("ℹ️ WORKFLOW PHASE [VERIFY]: All implementation tasks are complete — run full end-to-end verification now.");
+    const vbc = formatSkillIfUnread("verification-before-completion");
+    if (vbc) lines.push(`- Read first: ${vbc}.`);
+    const cmd = t?.testCommand || repoProfile?.discoveredTestCommands?.[0] || "your test/verification suite";
+    if (t?.verifyMethod !== "none_docs") {
+      lines.push(`- Run the full verification command \`${cmd}\` via native \`bash\` and exercise the modified code path directly.`);
+    }
+    const needsUi = state.uiEdited || t?.needsBrowserVerify === true;
+    if (needsUi && opts.chromeAvailable !== false && !state.browserVerified) {
+      lines.push(
+        "- **Honest Browser UI Verification:** Verify the actual modified UI surface, interactive state, and target viewport (e.g., <640px for mobile fixes) with 0 console errors via `chrome_navigate` + `chrome_snapshot`/`chrome_execute_js` (`/login` or error pages do not count).",
+      );
+    }
+    return lines.join("\n");
+  }
+
+  if (phase === "review") {
+    lines.push("ℹ️ WORKFLOW PHASE [REVIEW]: Full verification passed — run milestone review now.");
+    const rcr = formatSkillIfUnread("requesting-code-review");
+    if (rcr) lines.push(`- Read first: ${rcr}.`);
+    if (t?.needsRedTeam !== false) {
+      if (state.redTeamCircuitBroken) {
+        lines.push(
+          `- \`red-team\` limit reached (${state.redTeamRuns} run(s), ${state.redTeamBlocks} BLOCK) — summarize the diff & remaining items and ask the user whether to re-run or accept.`,
+        );
+      } else {
+        const verb = state.needsRedTeamRerun ? "Re-dispatch" : "Dispatch";
+        lines.push(
+          `- ${verb} \`subagent({ agent: "red-team", task: "...", cwd: "..." })\` once against your full diff and connected callers. If it returns \`Verdict: PASS\` with only optional Medium suggestions, report them to the user rather than triggering an unrequested edit→re-review loop.`,
+        );
+      }
+    } else {
+      lines.push('- Run a single focused `subagent({ agent: "code-reviewer", ... })` pass if non-trivial, then proceed.');
+    }
+    return lines.join("\n");
+  }
+
+  // phase === "finish"
+  lines.push("ℹ️ WORKFLOW PHASE [FINISH]: Execution, verification, and review are all complete — ready to wrap up.");
+  if (repoContract?.forbidsCommits) {
+    lines.push("- Repo AGENTS.md forbids commits unless explicitly asked — summarize your verified changes concisely for the user.");
+  } else {
+    const fdb = formatSkillIfUnread("finishing-a-development-branch");
+    if (fdb) {
+      lines.push(`- Now load ${fdb} (or present a concise verified summary and merge/PR options to the user).`);
+    } else {
+      lines.push("- Present a concise verified summary and branch-finishing options (merge / PR / keep branch) to the user.");
+    }
+  }
+  return lines.join("\n");
 }
 
 // Zero-dependency JSON Schema (compatible with TypeBox & Pi's ToolDefinition.parameters without external imports)
@@ -3748,9 +4155,6 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
 
   const refreshRepoProfiles = () => {
     repoProfile = discoverRepoProfile(cwd);
-    if (repoProfile.hasGraphify) {
-      ensureUntrackedGraphifyExcluded(cwd);
-    }
     learnedProfile = loadLearnedProfile(cwd, repoProfile.manifestFingerprint, repoProfile.agentsHash);
   };
 
@@ -3861,9 +4265,25 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
   // Inject pi-stack's static operating contract via Pi's native before_agent_start hook so
   // ~/.pi/agent/AGENTS.md and ~/.pi/agent/APPEND_SYSTEM.md stay 100% user-owned (and subagents
   // never receive the orchestrator contract because this extension exits early on subagents).
-  pi.on("before_agent_start", async (event: any) => {
+  // Any queued 1-shot phase briefing (from between-turn user approvals) rides on `{ message }`
+  // at the conversation tail — NEVER mutating systemPrompt, preserving 100% KV-cache hits!
+  pi.on("before_agent_start", async (event: any, ctx: any) => {
     const contract = loadPiStackSystemContract();
-    return injectPiStackSystemContract(event, contract);
+    const res = injectPiStackSystemContract(event, contract);
+    const pendingBriefing = gate.state.pendingPhaseBriefing;
+    if (pendingBriefing) {
+      gate.state.pendingPhaseBriefing = undefined;
+      persistAndSync(ctx);
+      return {
+        ...res,
+        message: {
+          customType: "workflow-phase",
+          content: pendingBriefing,
+          display: false,
+        },
+      };
+    }
+    return res;
   });
 
   for (const ev of ["session_start", "session_switch"] as const) {
@@ -4037,6 +4457,21 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       });
       if (verdict.invoked && !verdict.fallback) {
         if (gate.applyApprovalIntent(verdict.intent, verdict.executionMode)) {
+          if (verdict.intent === "approve_design_only") {
+            gate.state.pendingPhaseBriefing = buildPhaseBriefing("plan", gate.state, {
+              cwd,
+              repoProfile,
+              repoContract: activeContract,
+            });
+          } else if (verdict.intent === "approve_plan" || verdict.intent === "skip_plan_and_code") {
+            gate.state.pendingPhaseBriefing = buildPhaseBriefing("execute", gate.state, {
+              cwd,
+              repoProfile,
+              repoContract: activeContract,
+              currentBranch: getCurrentGitBranch(cwd),
+              chromeAvailable: hasChromeToolsInstalled(),
+            });
+          }
           persistAndSync(ctx);
         }
         return;
@@ -4045,7 +4480,24 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       return;
     }
 
+    const wasPlanApproved = gate.state.planApproved;
+    const wasBrainstormApproved = gate.state.brainstormApproved;
     if (gate.onInput(text, { forbidsPlanFilesInRepo: activeContract.forbidsPlanFilesInRepo })) {
+      if (!wasPlanApproved && gate.state.planApproved) {
+        gate.state.pendingPhaseBriefing = buildPhaseBriefing("execute", gate.state, {
+          cwd,
+          repoProfile,
+          repoContract: activeContract,
+          currentBranch: getCurrentGitBranch(cwd),
+          chromeAvailable: hasChromeToolsInstalled(),
+        });
+      } else if (!wasBrainstormApproved && gate.state.brainstormApproved && gate.state.artifacts.brainstorm && !gate.state.artifacts.plan) {
+        gate.state.pendingPhaseBriefing = buildPhaseBriefing("plan", gate.state, {
+          cwd,
+          repoProfile,
+          repoContract: activeContract,
+        });
+      }
       persistAndSync(ctx);
     }
   });
@@ -4233,86 +4685,32 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
 
       persistAndSync(ctx);
 
-      // Dynamic, just-in-time plugin checklist (ONLY lines relevant to THIS repo & task!)
+      // Phase-Aware Just-In-Time Briefing: emit ONLY instructions legal for the phase opening right now!
+      // Downstream phases (plan, execute, verify, review, finish) are injected ONLY when each phase opens.
       const lines: string[] = [
         `Triage accepted (${decision.kind}${judge.modelUsed ? ` · judged by ${judge.modelUsed}` : ""}).`,
       ];
-      if (abandonedPriorCodeWarning) {
-        abandonedPriorCodeWarning = false;
-        lines.push("- Note: Prior task was abandoned mid-way with edits in the working tree — run `git status` before editing so unrelated leftover edits don't mix into this task.");
-      }
-      if (repoProfile.hasGraphify) {
-        lines.push("- Graphify active: read `graphify-out/GRAPH_REPORT.md` before broad grepping, and run `graphify update .` after code edits.");
-      }
-
-      // Surface missing required skills split cleanly by lifecycle stage (pre-implement vs verify/finish)
-      const missingPreSkills = gate.getMissingRequiredSkills(repoProfile, repoContract, "pre_implement");
-      if (missingPreSkills.length > 0) {
-        const skList = missingPreSkills.map((s) => `\`${s.name}\` (${s.path})`).join(", ");
-        lines.push(`- Required skills to read BEFORE editing code: ${skList}.`);
-      }
-      const missingPostSkills = gate
-        .getMissingRequiredSkills(repoProfile, repoContract, "post_implement")
-        .filter((s) => SKILL_TO_PHASE[s.name] !== "finish");
-      if (missingPostSkills.length > 0) {
-        const skList = missingPostSkills.map((s) => `\`${s.name}\` (${s.path})`).join(", ");
-        lines.push(`- Later-stage skills (read at verify/review, not before Task 1): ${skList}.`);
-      }
-
-      // Surface project-local agents (.pi/agents/*) so they are NEVER ignored by subagent's default user scope!
-      if (repoProfile.projectAgents.length > 0) {
-        const agList = repoProfile.projectAgents
-          .map((a) => `\`${a.name}\`${a.description ? ` (${a.description.slice(0, 70)})` : ""}`)
-          .join(", ");
-        lines.push(
-          `- Project-local agents discovered in \`.pi/agents/\`: ${agList}. Pass \`agentScope: "both"\` when dispatching project-local agents via \`subagent\`.`,
-        );
-      }
+      const hadAbandoned = abandonedPriorCodeWarning;
+      abandonedPriorCodeWarning = false;
 
       if (decision.kind === "research") {
+        if (hadAbandoned) {
+          lines.push("- Note: Prior task was abandoned mid-way with edits in the working tree.");
+        }
         lines.push("- Research mode: read `deep-research` AND `research-bridge` skills (<location> from <available_skills>), use `web_search`/`fetch_content`, and write both `REPORT.md` and `AGENT_REFERENCE.md`. Coding gates disabled.");
-      } else if (decision.needsBrainstorm) {
-        const extPlansDir = getExternalPlansDir(cwd);
-        if (repoContract.forbidsPlanFilesInRepo) {
-          const trackerNote = repoContract.planningArtifactHint
-            ? `Track the work in ${repoContract.planningArtifactHint} per repo AGENTS.md (do NOT write plan files inside the repo). `
-            : "Repo AGENTS.md forbids plan files inside the repository. ";
-          lines.push(
-            `- Brainstorm & Approval active (LOCKED until user approves): ask clarifying/design questions one at a time via \`ask_user\` (do NOT lobby to skip the workflow), ${trackerNote}You may optionally save scratch design/plan docs outside the repo in \`${extPlansDir}/\` and WAIT for user approval before editing code.`,
-          );
-        } else {
-          lines.push(
-            "- Brainstorm & Approval active (LOCKED until user approves): read `brainstorming`, ask clarifying/design questions one at a time via `ask_user` (do NOT lobby to skip the workflow), write `docs/plans/*-design.md`, STOP for design approval, then write `docs/plans/*-plan.md` and WAIT for plan approval before editing code/tests.",
-          );
-        }
-        const curBranch = getCurrentGitBranch(cwd);
-        const protectedSet = new Set(["main", "master", ...(repoProfile.defaultBranch ? [repoProfile.defaultBranch] : [])]);
-        if (repoContract.forbidsCommits) {
-          lines.push("- Repo AGENTS.md forbids git commits unless explicitly asked — honor that constraint; still isolate feature work on a feature branch/worktree if already in a git repo.");
-        } else if (curBranch === null) {
-          lines.push("- Git hygiene (ENFORCED): No git repo yet — before editing code, initialize git and switch to a feature branch (`git init -b main && git add docs/ && git commit -m \"docs: design and plan\" && git checkout -b feat/<topic>`), then commit atomically per task.");
-        } else if (protectedSet.has(curBranch)) {
-          lines.push(`- Git hygiene (ENFORCED): Currently on protected default branch \`${curBranch}\` — direct code edits on \`${curBranch}\` are BLOCKED. Create a feature branch (\`git checkout -b feat/<topic>\`) or worktree (\`/skill:using-git-worktrees\`) before coding, and make small atomic commits per task.`);
-        } else {
-          lines.push(`- Git hygiene: On branch \`${curBranch}\` — make small atomic commits per task and finish via \`/skill:finishing-a-development-branch\`.`);
-        }
-      } else if (decision.kind === "bugfix") {
-        lines.push("- Bugfix mode: read `systematic-debugging` first, reproduce root cause, verify via tests/behavioral repro, fix, verify, and run `red-team` review.");
-      } else if (decision.kind === "trivial_fix") {
-        lines.push("- Trivial 1-file fix: verify on 1 source file (editing a 2nd source file will trigger scope-drift re-triage).");
-      }
-
-      if (repoContract.forbidsUnsolicitedTests) {
-        lines.push("- Repo AGENTS.md forbids adding unsolicited test files — run the existing test suite as baseline & regression check, plus exercise the modified behavior directly.");
-      }
-      if (chromeInfo) lines.push(`- ${chromeInfo}`);
-      if (decision.testCommand) {
-        lines.push(`- Verification command registered: \`${decision.testCommand}\` (run via native \`bash\`; also exercise the modified function/route directly, never just an import check).`);
-      } else if (repoProfile.discoveredTestCommands.length > 0 && decision.verifyMethod === "tests") {
-        lines.push(`- Auto-discovered test commands: ${repoProfile.discoveredTestCommands.slice(0, 4).join(", ")}.`);
-      }
-      if (decision.needsRedTeam) {
-        lines.push('- Milestone review required (AFTER tests + browser UI pass): dispatch `subagent({ agent: "red-team", task: "...", cwd: "..." })` before finishing. If red-team returns `Verdict: PASS` with only optional Medium items, report them to the user rather than triggering an unrequested edit→re-review loop.');
+      } else {
+        const openingPhase: Phase = decision.needsBrainstorm ? "brainstorm" : "execute";
+        lines.push(
+          buildPhaseBriefing(openingPhase, gate.state, {
+            cwd,
+            repoProfile,
+            repoContract,
+            currentBranch: getCurrentGitBranch(cwd),
+            chromeAvailable: hasChromeToolsInstalled(),
+            chromeInfo,
+            abandonedPriorCodeWarning: hadAbandoned,
+          }),
+        );
       }
 
       return {
@@ -4455,14 +4853,21 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           const changed = gate.applyApprovalIntent(verdict.intent, verdict.executionMode);
           if (changed) persistAndSync(ctx);
           if (verdict.intent === "approve_plan" || verdict.intent === "skip_plan_and_code") {
-            const modeTag =
-              verdict.executionMode && verdict.executionMode !== "unspecified"
-                ? ` (${verdict.executionMode} mode)`
-                : "";
-            gateNote = `\n\nℹ️ WORKFLOW GATE [PLAN APPROVED${modeTag}]: User approved implementation via ask_user — code edits unlocked (ensure you are on a feature branch/worktree before editing code).`;
+            const execBriefing = buildPhaseBriefing("execute", gate.state, {
+              cwd,
+              repoProfile,
+              repoContract: getActiveRepoContract(),
+              currentBranch: getCurrentGitBranch(cwd),
+              chromeAvailable: hasChromeToolsInstalled(),
+            });
+            gateNote = `\n\n${execBriefing}`;
           } else if (verdict.intent === "approve_design_only") {
-            gateNote =
-              "\n\nℹ️ WORKFLOW GATE [DESIGN APPROVED]: Proceed to writing `docs/plans/*-plan.md`; code edits stay locked until plan approval.";
+            const planBriefing = buildPhaseBriefing("plan", gate.state, {
+              cwd,
+              repoProfile,
+              repoContract: getActiveRepoContract(),
+            });
+            gateNote = `\n\n${planBriefing}`;
           } else if (verdict.intent === "revise") {
             gateNote =
               "\n\nℹ️ WORKFLOW GATE [REVISION REQUESTED]: Update design/plan docs per user feedback and wait for approval — code edits remain locked.";
@@ -4536,6 +4941,13 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
               "Verify the rendered UI in Chrome via chrome_navigate + chrome_snapshot/chrome_execute_js and confirm 0 console errors.",
             notice: "Press Enter to verify UI in Chrome.",
           },
+          tdd_remediation: {
+            opt: "Add/run covering tests for flagged TDD gap (Recommended)",
+            editorText:
+              gate.state.pendingTddRemediation?.remediation ||
+              `Add/run covering tests for the modified production files via \`${gate.state.triage?.testCommand || "the repo test suite"}\` and observe them pass.`,
+            notice: "Press Enter to resolve the flagged TDD/test gap.",
+          },
           red_team_rerun: {
             opt: "Re-run red-team review on fixes (Recommended)",
             editorText:
@@ -4586,6 +4998,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           gate.state.verified = true;
           gate.state.browserVerified = true;
           gate.state.reviewed = true;
+          gate.state.pendingTddRemediation = undefined;
           gate.state.needsRedTeamRerun = false;
           if (gate.state.planTotalTasks > 0) {
             gate.state.planCompletedIndices = Array.from(
@@ -4609,11 +5022,16 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
 
     // Stage 2: Implementation plan saved -> ask Micro-Critic #3 which execution strategy fits THIS plan!
     if (gate.state.artifacts.plan && !gate.state.planPrompted) {
-      const { summary, taskCount } = summarizePlanFile(cwd, gate.state.artifacts.plan);
+      const { summary, taskCount, overlappingFiles, uniqueFileCount } = summarizePlanFile(
+        cwd,
+        gate.state.artifacts.plan,
+      );
       const strategy = await judgeExecutionStrategy(ctx, judgeConfig, {
         planPath: gate.state.artifacts.plan,
         planSummary: summary,
         taskCount,
+        overlappingFiles,
+        uniqueFileCount,
       });
 
       const subagentBase = "Subagent-Driven — fresh subagent per task + review";
@@ -4646,14 +5064,30 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       if (picked === subagentOpt) {
         gate.state.brainstormApproved = true;
         gate.state.planApproved = true;
+        gate.state.executionMode = "subagent";
         gate.advanceForward("execute", false);
+        gate.state.pendingPhaseBriefing = buildPhaseBriefing("execute", gate.state, {
+          cwd,
+          repoProfile,
+          repoContract: getActiveRepoContract(),
+          currentBranch: getCurrentGitBranch(cwd),
+          chromeAvailable: hasChromeToolsInstalled(),
+        });
         persistAndSync(ctx);
         ctx.ui.setEditorText?.("/skill:subagent-driven-development");
         ctx.ui.notify?.("Plan approved! Press Enter to start subagent-driven execution.", "info");
       } else if (picked === directOpt) {
         gate.state.brainstormApproved = true;
         gate.state.planApproved = true;
+        gate.state.executionMode = "direct";
         gate.advanceForward("execute", false);
+        gate.state.pendingPhaseBriefing = buildPhaseBriefing("execute", gate.state, {
+          cwd,
+          repoProfile,
+          repoContract: getActiveRepoContract(),
+          currentBranch: getCurrentGitBranch(cwd),
+          chromeAvailable: hasChromeToolsInstalled(),
+        });
         persistAndSync(ctx);
         ctx.ui.setEditorText?.("/skill:executing-plans");
         ctx.ui.notify?.("Plan approved! Press Enter to execute the plan in this session.", "info");
@@ -4681,13 +5115,26 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       if (picked === planOpt) {
         gate.state.brainstormApproved = true;
         gate.advanceForward("plan", false);
+        gate.state.pendingPhaseBriefing = buildPhaseBriefing("plan", gate.state, {
+          cwd,
+          repoProfile,
+          repoContract: getActiveRepoContract(),
+        });
         persistAndSync(ctx);
         ctx.ui.setEditorText?.("/skill:writing-plans");
         ctx.ui.notify?.("Design approved! Press Enter to write the implementation plan.", "info");
       } else if (picked === skipOpt) {
         gate.state.brainstormApproved = true;
         gate.state.planApproved = true;
+        gate.state.executionMode = "direct";
         gate.advanceForward("execute", false);
+        gate.state.pendingPhaseBriefing = buildPhaseBriefing("execute", gate.state, {
+          cwd,
+          repoProfile,
+          repoContract: getActiveRepoContract(),
+          currentBranch: getCurrentGitBranch(cwd),
+          chromeAvailable: hasChromeToolsInstalled(),
+        });
         persistAndSync(ctx);
         ctx.ui.notify?.("Plan skipped — code edits unlocked.", "info");
       } else if (picked === reviseOpt) {
@@ -4818,7 +5265,13 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           persistAndSync(ctx);
         } else if (check.gate === "tdd") {
           gate.state.tddOverride = true;
+          gate.state.pendingTddRemediation = undefined;
           persistAndSync(ctx);
+        } else if (check.gate === "red_team_order") {
+          if (gate.state.pendingTddRemediation) {
+            gate.state.pendingTddRemediation = undefined;
+            persistAndSync(ctx);
+          }
         } else if (check.gate === "approval") {
           gate.state.brainstormApproved = true;
           gate.state.planApproved = true;
@@ -4936,11 +5389,40 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
 
     if (toolName === "plan_tracker") {
       const pt = gate.onPlanTracker(input, isError);
+      const warnings: string[] = [];
+      if (pt.warning) warnings.push(pt.warning);
+      if (pt.enteredVerify) {
+        const chromeAvail = hasChromeToolsInstalled();
+        const needsUi = gate.state.uiEdited || gate.state.triage?.needsBrowserVerify === true;
+        const alreadyVerifiedAll =
+          gate.state.verified &&
+          (!needsUi || !chromeAvail || gate.state.browserVerified) &&
+          !gate.state.pendingTddRemediation;
+        if (!alreadyVerifiedAll) {
+          warnings.push(
+            buildPhaseBriefing("verify", gate.state, {
+              cwd,
+              repoProfile,
+              repoContract: getActiveRepoContract(),
+              chromeAvailable: chromeAvail,
+            }),
+          );
+        } else if (!gate.state.reviewed && gate.state.triage?.needsRedTeam !== false) {
+          warnings.push(
+            buildPhaseBriefing("review", gate.state, {
+              cwd,
+              repoProfile,
+              repoContract: getActiveRepoContract(),
+              chromeAvailable: chromeAvail,
+            }),
+          );
+        }
+      }
       if (pt.changed) {
         persistAndSync(ctx);
       }
-      if (pt.warning) {
-        return { content: appendWarnings(event.content as any, [pt.warning]) };
+      if (warnings.length > 0) {
+        return { content: appendWarnings(event.content as any, warnings) };
       }
       return;
     }
@@ -4957,19 +5439,22 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             : undefined;
       const knownCmds = gate.getKnownTestCommands(repoProfile, learnedProfile);
       const chromeAvail = hasChromeToolsInstalled();
-      const { changed, warnings, needsCustomTestJudge, needsAmbiguousTestJudge } = gate.onBashResult(
-        command,
-        text,
-        isError,
-        exitCode,
-        knownCmds,
-        {
-          chromeAvailable: chromeAvail,
-          extraKnownBrowserCommands: learnedProfile.verifiedBrowserCommands,
-        },
-      );
+      const wasVerifyComplete = gate.state.phases.verify === "complete";
+      const { changed, warnings, needsCustomTestJudge, needsAmbiguousTestJudge, shouldAuditDirectTdd } =
+        gate.onBashResult(
+          command,
+          text,
+          isError,
+          exitCode,
+          knownCmds,
+          {
+            chromeAvailable: chromeAvail,
+            extraKnownBrowserCommands: learnedProfile.verifiedBrowserCommands,
+          },
+        );
 
       let extraChanged = false;
+      let verifiedByJudge = false;
       if (needsAmbiguousTestJudge) {
         const ambig = await judgeAmbiguousTestOutput(ctx, judgeConfig, {
           sanitizedCommand: sanitizeCommandSummary(command),
@@ -4982,12 +5467,14 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             verifiedBrowserUi: isBrowserE2eCommand(command, learnedProfile.verifiedBrowserCommands),
           });
           extraChanged = marked.changed;
+          verifiedByJudge = true;
           warnings.push(...marked.warnings);
         }
       } else if (needsCustomTestJudge && isExitCodeAuthoritative(command)) {
         if (judgeConfig.criticMode === "off" && gate.state.triage?.verifyMethod === "manual_smoke") {
           const marked = gate.markVerifiedByJudge(command, { chromeAvailable: chromeAvail });
           extraChanged = marked.changed;
+          verifiedByJudge = true;
           warnings.push(...marked.warnings);
         } else {
           const diffStat = getGitDiffStat(cwd);
@@ -5005,6 +5492,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
               verifiedBrowserUi: judge.verifiedBrowserUi === true,
             });
             extraChanged = marked.changed;
+            verifiedByJudge = true;
             warnings.push(...marked.warnings);
             let profileDirty = false;
             if (
@@ -5040,6 +5528,110 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         if (polishCheck.note) warnings.push(polishCheck.note);
       }
 
+      // Direct-Mode Atomic Judge LLM for TDD & Test Completion (Micro-Critic #12):
+      // Evaluates the real ground-truth tool trace when production logic was modified
+      // (skipped for already-resolved cosmetic post-PASS polish deltas)!
+      const directTrace = gate.state.tddTrace || [];
+      const hasDirectProdEdits = directTrace.some((e) => e.kind === "edit_prod");
+      const shouldRunDirectTddJudge =
+        !polishCheck.resolved &&
+        (shouldAuditDirectTdd || (verifiedByJudge && hasDirectProdEdits)) &&
+        gate.state.verified &&
+        !gate.state.tddOverride &&
+        gate.state.triage?.verifyMethod !== "none_docs" &&
+        gate.state.lastAuditedDirectTraceLen !== directTrace.length;
+
+      if (shouldRunDirectTddJudge) {
+        const activeContract = getActiveRepoContract();
+        const prodFiles = [...new Set(directTrace.filter((e) => e.kind === "edit_prod").map((e) => e.target))];
+        const testFiles = [...new Set(directTrace.filter((e) => e.kind === "edit_test").map((e) => e.target))];
+        const cleanRedGreen = hasCleanDeterministicRedGreen(directTrace, {
+          forbidsUnsolicitedTests: activeContract.forbidsUnsolicitedTests,
+        });
+        const passAfterProd = hasPassingTestAfterLastProdEdit(directTrace);
+        const tddVerdict = await judgeTddAndTestCompletion(ctx, judgeConfig, {
+          mode: "direct",
+          taskDescription: initialTaskPrompt || gate.state.triage?.reason || "",
+          prodFiles,
+          testFiles,
+          traceSummary: formatTddTraceSummary(directTrace),
+          repoSummary: repoProfile.summary,
+          triageKind: gate.state.triage?.kind || "unknown",
+          forbidsUnsolicitedTests: activeContract.forbidsUnsolicitedTests,
+          hasCleanRedGreenCycle: cleanRedGreen,
+          hasPassingTestAfterLastProdEdit: passAfterProd,
+        });
+        gate.state.lastAuditedDirectTraceLen = directTrace.length;
+        extraChanged = true;
+
+        if (tddVerdict.severity === "block" && !tddVerdict.fallback) {
+          gate.state.verified = false;
+          gate.state.pendingTddRemediation = {
+            source: "direct",
+            reason: tddVerdict.reason,
+            remediation: tddVerdict.remediation,
+            files: prodFiles,
+          };
+          if (gate.state.phases.verify === "complete") {
+            gate.state.phases.verify = gate.hasIncompletePlanTasks() ? "pending" : "active";
+          }
+          // Strip any premature post-verify/review nudges since verification was rejected
+          for (let i = warnings.length - 1; i >= 0; i -= 1) {
+            if (warnings[i].includes("RED-TEAM") || warnings[i].includes("WORKFLOW PHASE [REVIEW]")) {
+              warnings.splice(i, 1);
+            }
+          }
+          warnings.push(
+            `⚠️ WORKFLOW GATE [TEST/TDD JUDGE BLOCK]: ${tddVerdict.reason}${tddVerdict.remediation ? ` Next: ${tddVerdict.remediation}` : ""}`,
+          );
+        } else {
+          if (gate.state.pendingTddRemediation) {
+            gate.state.pendingTddRemediation = undefined;
+            gate.syncDerivedPhases({ chromeAvailable: chromeAvail });
+          }
+          if (tddVerdict.severity === "warn" && !tddVerdict.fallback) {
+            warnings.push(`⚠️ WORKFLOW GATE [TDD JUDGE WARN]: ${tddVerdict.reason}`);
+          }
+        }
+      }
+
+      // Phase-Aware Transition: when verify just completed cleanly, inject ONLY the newly unlocked phase briefing!
+      if (
+        !wasVerifyComplete &&
+        gate.state.phases.verify === "complete" &&
+        gate.state.verified &&
+        !gate.state.pendingTddRemediation &&
+        !polishCheck.resolved
+      ) {
+        const needsReview = gate.state.triage
+          ? gate.state.triage.needsRedTeam
+          : gate.state.phases.brainstorm !== "pending" || gate.state.phases.plan !== "pending";
+        if (needsReview && !gate.state.reviewed) {
+          for (let i = warnings.length - 1; i >= 0; i -= 1) {
+            if (warnings[i].includes("NEXT: RED-TEAM REVIEW") || warnings[i].includes("RE-RUN RED-TEAM")) {
+              warnings.splice(i, 1);
+            }
+          }
+          warnings.push(
+            buildPhaseBriefing("review", gate.state, {
+              cwd,
+              repoProfile,
+              repoContract: getActiveRepoContract(),
+              chromeAvailable: chromeAvail,
+            }),
+          );
+        } else if (gate.evaluateExitReadiness({ chromeAvailable: chromeAvail }).ready) {
+          warnings.push(
+            buildPhaseBriefing("finish", gate.state, {
+              cwd,
+              repoProfile,
+              repoContract: getActiveRepoContract(),
+              chromeAvailable: chromeAvail,
+            }),
+          );
+        }
+      }
+
       if (changed || extraChanged) persistAndSync(ctx);
       if (warnings.length > 0) {
         return { content: appendWarnings(event.content as any, warnings) };
@@ -5053,11 +5645,39 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       if (br.warning) warnings.push(br.warning);
 
       let extraChanged = false;
+      let polishResolved = false;
       if (br.changed && gate.state.browserVerified) {
         const polishCheck = await maybeResolvePostPassPolish(ctx, hasChromeToolsInstalled());
         if (polishCheck.resolved) {
           extraChanged = true;
+          polishResolved = true;
           if (polishCheck.note) warnings.push(polishCheck.note);
+        }
+      }
+
+      if (br.verifyNowComplete && !polishResolved) {
+        const chromeAvail = hasChromeToolsInstalled();
+        const needsReview = gate.state.triage
+          ? gate.state.triage.needsRedTeam
+          : gate.state.phases.brainstorm !== "pending" || gate.state.phases.plan !== "pending";
+        if (needsReview && !gate.state.reviewed) {
+          warnings.push(
+            buildPhaseBriefing("review", gate.state, {
+              cwd,
+              repoProfile,
+              repoContract: getActiveRepoContract(),
+              chromeAvailable: chromeAvail,
+            }),
+          );
+        } else if (gate.evaluateExitReadiness({ chromeAvailable: chromeAvail }).ready) {
+          warnings.push(
+            buildPhaseBriefing("finish", gate.state, {
+              cwd,
+              repoProfile,
+              repoContract: getActiveRepoContract(),
+              chromeAvailable: chromeAvail,
+            }),
+          );
         }
       }
 
@@ -5114,6 +5734,82 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
             }
           }
         }
+
+        // 1b. Subagent Atomic Judge LLM for TDD & Test Completion (Micro-Critic #12):
+        // Inspect ground-truth tool traces from event.details.results[].messages for mutating subagents!
+        const subResults = Array.isArray((event.details as any)?.results)
+          ? ((event.details as any).results as any[])
+          : [];
+        if (
+          !isError &&
+          !gate.state.tddOverride &&
+          gate.state.triage?.verifyMethod !== "none_docs" &&
+          subResults.length > 0
+        ) {
+          const activeContract = getActiveRepoContract();
+          const knownCmds = gate.getKnownTestCommands(repoProfile, learnedProfile);
+          const knownBrowserCmds = learnedProfile.verifiedBrowserCommands || [];
+          for (const r of subResults) {
+            const agentName = String(r?.agent || "");
+            if (!agentName || isReadOnlyAgent(agentName, snapEntry.cwd)) continue;
+            const trace = extractSubagentExecutionTrace(
+              r,
+              snapEntry.cwd,
+              {
+                toRepoRelative,
+                isCodeFile,
+                isTestFile,
+                isPureStylingOrMarkup,
+                isConfigFile,
+                isTestCommand: (cmd) =>
+                  isBrowserE2eCommand(cmd, knownBrowserCmds) || isTestCommand(cmd, knownCmds),
+                classifyTestResult,
+                isExitCodeAuthoritative,
+                sanitizeCommand: sanitizeCommandSummary,
+              },
+              { forbidsUnsolicitedTests: activeContract.forbidsUnsolicitedTests },
+            );
+            if (trace.prodFiles.length === 0) continue;
+
+            const tddVerdict = await judgeTddAndTestCompletion(ctx, judgeConfig, {
+              mode: "subagent",
+              taskDescription: trace.taskSummary || String(input.task || "").slice(0, 400),
+              prodFiles: trace.prodFiles,
+              testFiles: trace.testFiles,
+              traceSummary: trace.traceSummary,
+              repoSummary: repoProfile.summary,
+              triageKind: gate.state.triage?.kind || "unknown",
+              forbidsUnsolicitedTests: activeContract.forbidsUnsolicitedTests,
+              hasCleanRedGreenCycle: trace.hasCleanRedGreenCycle,
+              hasPassingTestAfterLastProdEdit: trace.hasPassingTestAfterLastProdEdit,
+            });
+
+            if (tddVerdict.severity === "block" && !tddVerdict.fallback) {
+              gate.state.verified = false;
+              gate.state.pendingTddRemediation = {
+                source: `subagent:${agentName}`,
+                reason: tddVerdict.reason,
+                remediation: tddVerdict.remediation,
+                files: trace.prodFiles,
+              };
+              stateChanged = true;
+              extraWarnings.push(
+                `⚠️ WORKFLOW GATE [IMPLEMENTER TEST/TDD BLOCK]: \`${agentName}\` ${tddVerdict.reason}${tddVerdict.remediation ? ` Next: ${tddVerdict.remediation}` : ""}`,
+              );
+            } else {
+              if (gate.state.pendingTddRemediation) {
+                gate.state.pendingTddRemediation = undefined;
+                stateChanged = true;
+              }
+              if (tddVerdict.severity === "warn" && !tddVerdict.fallback) {
+                extraWarnings.push(
+                  `⚠️ WORKFLOW GATE [IMPLEMENTER TDD WARN]: \`${agentName}\` ${tddVerdict.reason}`,
+                );
+              }
+            }
+          }
+        }
+
         if (!isError && gate.hasIncompletePlanTasks()) {
           extraWarnings.push(
             `ℹ️ WORKFLOW GATE [PLAN TRACKER]: ${gate.state.planCompletedIndices.length}/${gate.state.planTotalTasks} tasks marked complete — tick off finished task(s) via plan_tracker({ action: "update", index, status: "complete" }).`,
@@ -5122,6 +5818,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       }
 
       // 2. Evaluate milestone reviews (and route genuinely ambiguous review prose to Micro-Critic #4)
+      const wasReviewed = gate.state.reviewed;
       const rev = gate.onSubagentResult(input, event.details, text, isError);
       if (rev.changed) {
         if (gate.state.reviewed && gate.state.redTeamEverPassed) {
@@ -5145,6 +5842,21 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           if (typeof lines === "number") gate.state.lastRedTeamPassDiffLines = lines;
         }
         stateChanged = true;
+      }
+
+      if (
+        !wasReviewed &&
+        gate.state.reviewed &&
+        gate.evaluateExitReadiness({ chromeAvailable: hasChromeToolsInstalled() }).ready
+      ) {
+        extraWarnings.push(
+          buildPhaseBriefing("finish", gate.state, {
+            cwd,
+            repoProfile,
+            repoContract: getActiveRepoContract(),
+            chromeAvailable: hasChromeToolsInstalled(),
+          }),
+        );
       }
 
       if (stateChanged) persistAndSync(ctx);
