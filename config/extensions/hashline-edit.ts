@@ -67,9 +67,10 @@ export default function hashlineEditExtension(pi: ExtensionAPI) {
   const stats = { edits: 0, failures: 0, staleRejections: 0 };
 
   const syncStatus = (ctx: any) => {
+    // Stay silent in footer when enabled (normal default) so bottom bar stays uncluttered
     ctx?.ui?.setStatus?.(
       "hashline",
-      styledStatus(ctx, "dim", runtimeEnabled ? "hashline: on" : "hashline: off"),
+      runtimeEnabled ? undefined : styledStatus(ctx, "dim", "hashline: off"),
     );
   };
 

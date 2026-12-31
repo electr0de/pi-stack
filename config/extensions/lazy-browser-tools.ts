@@ -93,12 +93,9 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
             (e?.message?.role === "user" || e?.message?.role === "assistant"),
         );
       if (hasConversationMessages) return;
-      const { changed, total } = setChromeTools(false);
-      if (total > 0 && !chromeEnv.usable) {
-        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "dim", `browser: unavailable (${chromeEnv.reason})`));
-      } else if (changed > 0) {
-        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "dim", "browser: idle (/browser-tools on)"));
-      }
+      setChromeTools(false);
+      // Stay invisible in footer when idle/unavailable so the bottom bar stays uncluttered
+      ctx?.ui?.setStatus?.("browser-tools", undefined);
     });
   }
 
@@ -115,7 +112,7 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
     parameters: PARAMS,
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       if (params.enabled && !chromeEnv.usable) {
-        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "dim", `browser: unavailable (${chromeEnv.reason})`));
+        ctx?.ui?.setStatus?.("browser-tools", undefined);
         return {
           content: [
             {
@@ -137,9 +134,7 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
       }
       ctx?.ui?.setStatus?.(
         "browser-tools",
-        params.enabled
-          ? styledStatus(ctx, "accent", `browser: active (${total} tools, cache-pinned)`)
-          : styledStatus(ctx, "dim", "browser: idle (/browser-tools on)"),
+        params.enabled ? styledStatus(ctx, "accent", "chrome: on") : undefined,
       );
       const names = getChromeTools().join(", ");
       const msg = params.enabled
@@ -177,13 +172,13 @@ export default function lazyBrowserToolsExtension(pi: ExtensionAPI) {
         if (!chromeEnv.usable) {
           ctx?.ui?.notify?.(`Enabled ${total} Chrome tools, but note: ${chromeEnv.reason}.`, "warning");
         }
-        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "accent", `browser: active (${total} tools, cache-pinned)`));
+        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "accent", "chrome: on"));
         ctx?.ui?.notify?.(`Enabled ${total} Chrome DevTools tools.`, "info");
         return;
       }
       if (arg === "off") {
         setChromeTools(false);
-        ctx?.ui?.setStatus?.("browser-tools", styledStatus(ctx, "dim", "browser: idle (/browser-tools on)"));
+        ctx?.ui?.setStatus?.("browser-tools", undefined);
         ctx?.ui?.notify?.("Disabled Chrome DevTools tools.", "info");
         return;
       }

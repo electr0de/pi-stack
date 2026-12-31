@@ -2,9 +2,9 @@
 
 ## 1. Mandatory Decision Gate (`workflow_decision`) & Repo Precedence
 Before writing design/plan docs, asking clarifying `ask_user` questions, editing code/config/tests, or dispatching mutating subagents, call `workflow_decision({ action: "triage", ... })` once (after brief recon — don't loop >5 reads without triaging) to honestly declare:
-- `kind`: `trivial_fix` | `bugfix` | `feature` | `ui_only` | `research` | `refactor` | `chore_config`
-- `needsBrainstorm`, `needsBrowserVerify`, `needsRedTeam`, `skillsToLoad`, `testCommand`, `verifyMethod`, `libraryCheck`, and `reason`.
-- **Judge scope by design ambiguity & blast radius (not backend vs CSS):** Lightweight shortcuts (`needsBrainstorm: false, needsRedTeam: false`) apply ONLY to single-file, zero-ambiguity tweaks (e.g., 1 typo, color, font, or spacing tweak). Any multi-file/multi-view change or UX/layout task with design trade-offs requires `needsBrainstorm: true` and `needsRedTeam: true`.
+- `kind`: `trivial_fix` | `bugfix` | `feature` | `ui_only` | `research` | `ideation` | `refactor` | `chore_config`
+- `workflowTier` (`trivial` | `compact` | `full`), `needsBrainstorm`, `needsBrowserVerify`, `needsRedTeam`, `needsAssets` (`none` | `2d` | `3d` | `2d+3d`), `domain` (`general` | `web_ui` | `game_2d` | `game_3d`), `skillsToLoad`, `testCommand`, `verifyMethod`, `libraryCheck`, and `reason`.
+- **Judge scope by design ambiguity & blast radius (not backend vs CSS):** `trivial` applies ONLY to single-file, zero-ambiguity tweaks. `compact` fits well-defined 2–4 file tasks/bugfixes with low design ambiguity (direct mini-plan + TDD + bounded review). Any new app/website/game from scratch, refactor, or UX/layout task with design trade-offs requires `workflowTier: "full"` (`needsBrainstorm: true`, `needsRedTeam: true`). Set `needsAssets` ONLY when custom illustrated artwork, logos, banners, posters, sprites, or 3D `.glb` models are wanted (keep `"none"` for procedural/code-only work).
 - **Repo `AGENTS.md`, `.pi/skills/*`, and `.pi/agents/*` take precedence** over generic conventions. Read every required skill listed by the active phase briefing BEFORE acting.
 - **Stay strictly inside the active phase:** Follow ONLY the phase briefing delivered when each phase opens. Never jump ahead to later phases before the current phase completes.
 
@@ -17,6 +17,6 @@ Before writing design/plan docs, asking clarifying `ask_user` questions, editing
 
 ## 3. Stack Runtime Notes
 - `workflow-gate.ts` stores session state, learned repo profiles, and external plans outside project repos under `~/.pi/agent/workflow-gate/<repo-hash>/` (keyed by git common-dir so worktrees share profiles and `git status` stays clean).
-- Commands: `/workflow-status`, `/workflow-next`, `/workflow-reset`, `/workflow-bypass`, `/workflow-critic [shortcuts-only|always|off|status|model <id>]`, `/workflow-profile [show|clear]`, `/hashline [on|off|status]`, `/worktree [on|off|status]`.
+- Commands: `/workflow-status`, `/workflow-next`, `/workflow-reset`, `/workflow-bypass`, `/workflow-critic [shortcuts-only|always|off|status|model <id>]`, `/workflow-profile [show|clear]`, `/hashline [on|off|status]`, `/worktree [on|off|status]`, `/creative-assets [on|off|status|provider|model]`.
 - User agent files in `~/.pi/agent/agents/` omit `model:` by default so children inherit `defaultModel` (pin `model:` or extra `tools:` on a role if desired — `./install.sh --upgrade` preserves both).
 - OpenRouter `:floor` / `:nitro` variants: Pi parses `provider/model:<suffix>` as a thinking level; register `:floor`/`:nitro` explicitly in `~/.pi/agent/models.json` with `compat` copied from `models-store.json`.

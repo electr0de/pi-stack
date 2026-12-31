@@ -48,9 +48,10 @@ export default function worktreeHelperExtension(pi: ExtensionAPI) {
   let runtimeEnabled = startup.enabled;
 
   const syncStatus = (ctx: any) => {
+    // Stay silent in footer when ready (normal default) so bottom bar stays uncluttered
     ctx?.ui?.setStatus?.(
       "worktree",
-      styledStatus(ctx, "dim", runtimeEnabled ? "worktree: ready" : "worktree: off"),
+      runtimeEnabled ? undefined : styledStatus(ctx, "dim", "worktree: off"),
     );
   };
 

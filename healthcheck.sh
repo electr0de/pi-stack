@@ -396,11 +396,11 @@ else
 fi
 
 EXT_MISSING=()
-for f in workflow-gate.ts lazy-browser-tools.ts hashline-edit.ts worktree-helper.ts lib/repo-profile.ts lib/decision-judge.ts lib/hashline.ts lib/worktree.ts; do
+for f in workflow-gate.ts lazy-browser-tools.ts hashline-edit.ts worktree-helper.ts creative-assets.ts lib/repo-profile.ts lib/decision-judge.ts lib/tdd-trace.ts lib/hashline.ts lib/worktree.ts lib/creative-assets.ts; do
   [ -s "$PI_AGENT_DIR/extensions/$f" ] || EXT_MISSING+=("$f")
 done
 if [ "${#EXT_MISSING[@]}" -eq 0 ]; then
-  record_check "files" "PASS" "Local extensions" "8/8 present (workflow-gate, lazy-browser-tools, hashline-edit, worktree-helper, lib/*)"
+  record_check "files" "PASS" "Local extensions" "11/11 present (workflow-gate, lazy-browser-tools, hashline-edit, worktree-helper, creative-assets, lib/*)"
 else
   record_check "files" "FAIL" "Local extensions" "missing: ${EXT_MISSING[*]}" "Re-run ./install.sh"
 fi
@@ -441,10 +441,11 @@ fi
 
 SKILL_MISSING=()
 [ -f "$PI_AGENT_DIR/skills/research-bridge/SKILL.md" ] || SKILL_MISSING+=("research-bridge")
+[ -f "$PI_AGENT_DIR/skills/game-craft/SKILL.md" ] || SKILL_MISSING+=("game-craft")
 [ -f "$AGENTS_SKILLS_DIR/impeccable/SKILL.md" ] || SKILL_MISSING+=("impeccable")
 [ -f "$AGENTS_SKILLS_DIR/deep-research/SKILL.md" ] || SKILL_MISSING+=("deep-research")
 if [ "${#SKILL_MISSING[@]}" -eq 0 ]; then
-  record_check "files" "PASS" "Skills" "3/3 present (research-bridge, impeccable, deep-research)"
+  record_check "files" "PASS" "Skills" "4/4 present (research-bridge, game-craft, impeccable, deep-research)"
 else
   record_check "files" "WARN" "Skills" "missing: ${SKILL_MISSING[*]}" "Re-run ./install.sh (without --skip-skills)"
 fi
