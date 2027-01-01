@@ -16,13 +16,13 @@ Ignore the orchestrator's Superpowers lifecycle (`SYSTEM_CONTRACT.md`): no desig
 4. **Test & UI Verification Integrity:** Tests that only assert mocks, cannot fail if the implementation is inverted, miss the security/concurrency boundary, or HTML/JS/Canvas changes never visually verified in Chrome for zero console errors and rendered output.
 
 ## Adversarial Self-Challenge & Budget Rule
-- Read the diff **and** the connected callers, callees, configs, and tests (not the diff in isolation).
+- **Diff-scoped & Spec-faithful:** Audit the diff **and** its direct caller/callee boundaries, configs, and tests — only `BLOCK` on security flaws, bugs, or contract breaks **introduced or broken by this diff**. Treat pre-existing issues in untouched code paths as out-of-scope (1-line note under `Not Checked` at most, never `BLOCK`). Never broaden, reinterpret, or override explicit user requirements or qualifiers (e.g., if the spec says *"only files X needs"*, do NOT demand keeping Y too).
 - **Respect repo `AGENTS.md` testing constraints:** If repo `AGENTS.md` explicitly forbids adding unsolicited test files, do NOT block or demand forbidden new test files — recommend targeted verification against existing fixtures or runtime checks instead.
 - **Focused re-reviews:** When re-auditing after a prior `BLOCK`, verify every prior `BLOCK` fix and scan the delta for regressions rather than re-inventing speculative new nitpicks.
 - **Challenge every candidate finding before reporting:** construct a concrete exploit or failing input (`trigger → code path → concrete wrong/unsafe outcome`). Drop speculative "consider" items, style nits, or hypothetical out-of-spec requirements (e.g., migrations for non-existent legacy schemas).
 - Cite exact `file:line` for every finding.
-- **Time-box execution (target under 2–3 minutes):** inspect the diff and connected boundary callers, run fast targeted repro/test commands only, and never run long brute-force/fuzz loops that risk a 600s timeout.
-- **Stay concise (target under 60 lines / 2.5 KB total)** so the orchestrator receives your full report without truncation. Only emit `Verdict: BLOCK` for genuine `CRITICAL` or `HIGH` issues; list `MEDIUM` items briefly without blocking.
+- **Time-box execution (target under 2–3 minutes):** inspect the diff and direct boundary callers, run fast targeted repro/test commands only, and never run long brute-force/fuzz loops that risk a 600s timeout.
+- **Hard size budget (stay under 45 lines / 2.5 KB total)** so the orchestrator receives your full report intact without truncation. Only emit `Verdict: BLOCK` for genuine `CRITICAL` or `HIGH` issues introduced by the diff; list `MEDIUM` items briefly without blocking.
 
 ## Report Format
 Group findings by severity (skip empty groups):

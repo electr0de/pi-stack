@@ -3360,11 +3360,8 @@ export class WorkflowGate {
         this.state.redTeamRerunPrompted = false;
         this.state.redTeamBlocks = (this.state.redTeamBlocks || 0) + 1;
         const isCompact = this.state.workflowTier === "compact";
-        if (
-          (isCompact && (this.state.redTeamBlocks >= 2 || this.state.redTeamRuns >= 2)) ||
-          this.state.redTeamBlocks >= 2 ||
-          this.state.redTeamRuns >= 3
-        ) {
+        // Compact tier: exactly ONE red-team review (no re-dispatch); full tier: up to 2 BLOCKs / 3 runs.
+        if (isCompact || this.state.redTeamBlocks >= 2 || this.state.redTeamRuns >= 3) {
           this.state.redTeamCircuitBroken = true;
         }
       }
@@ -4089,14 +4086,18 @@ export function buildPhaseBriefing(
     const rcr = formatSkillIfUnread("requesting-code-review");
     if (rcr) lines.push(`- Read first: ${rcr}.`);
     if (t?.needsRedTeam !== false) {
-      if (state.redTeamCircuitBroken) {
+      if (state.redTeamCircuitBroken && state.workflowTier === "compact") {
+        lines.push(
+          `- The single compact \`red-team\` pass returned BLOCK. Fix its \`CRITICAL\`/\`HIGH\` findings that are within the user's stated scope, re-run the tests, and do NOT re-dispatch \`red-team\`. Then report what you fixed and any remaining items to the user.`,
+        );
+      } else if (state.redTeamCircuitBroken) {
         lines.push(
           `- \`red-team\` limit reached (${state.redTeamRuns} run(s), ${state.redTeamBlocks} BLOCK) — summarize the diff & remaining items and ask the user whether to re-run or accept.`,
         );
       } else {
         const verb = state.needsRedTeamRerun ? "Re-dispatch" : "Dispatch";
         lines.push(
-          `- ${verb} \`subagent({ agent: "red-team", task: "...", cwd: "..." })\` against your full diff and connected callers. If \`Verdict: BLOCK\`, fix all \`CRITICAL\`/\`HIGH\` findings (optional \`MEDIUM\` items may be fixed if trivial or reported), re-verify, then re-dispatch \`red-team\` against the fixes. If \`Verdict: PASS\` (even with optional \`MEDIUM\` notes), report them to the user and stop — do not trigger an unrequested edit→re-review loop.`,
+          `- ${verb} \`subagent({ agent: "red-team", task: "...", cwd: "..." })\` scoped to your diff and direct caller/callee boundaries — include the **verbatim user requirements/qualifiers** (never paraphrase away constraints) and changed file list. If \`Verdict: BLOCK\`, fix all \`CRITICAL\`/\`HIGH\` findings (optional \`MEDIUM\` items may be fixed if trivial or reported), re-verify, then re-dispatch \`red-team\` against the fixes. If \`Verdict: PASS\` (even with optional \`MEDIUM\` notes), report them to the user and stop — do not trigger an unrequested edit→re-review loop.`,
         );
       }
     } else {

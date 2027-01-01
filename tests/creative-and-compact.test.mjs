@@ -216,11 +216,10 @@ describe("Compact Small-Task Workflow, Ideation, Judge Escalations & Lazy Creati
     assert.equal(gate.state.multiFileApproved, true);
     assert.equal(gate.isAwaitingApproval(), false);
 
-    // Compact red-team circuit breaker trips after 1 BLOCK + 1 rerun (redTeamRuns >= 2)!
-    gate.applyMilestoneReviewVerdict("block", "subagent:red-team", true);
-    assert.equal(gate.state.redTeamCircuitBroken, false);
+    // Compact red-team is capped at exactly ONE review: the first BLOCK trips the circuit breaker.
     gate.applyMilestoneReviewVerdict("block", "subagent:red-team", true);
     assert.equal(gate.state.redTeamCircuitBroken, true);
+    assert.equal(gate.state.redTeamRuns, 1);
   });
 
   test("judgeTriageDecision catches shortcuts on compact->full, missing needsAssets, game domain, and fake ideation", async () => {

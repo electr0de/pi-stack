@@ -1024,6 +1024,7 @@ describe("Pillar 4 & 5: Repo-Aware TDD, Direct-Mode Parity, Honest UI & Bounded 
     gate.applyTriageDecision(
       {
         kind: "feature",
+        workflowTier: "full",
         needsBrainstorm: false,
         needsBrowserVerify: true,
         needsRedTeam: true,
