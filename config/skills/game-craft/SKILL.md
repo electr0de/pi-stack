@@ -1,6 +1,6 @@
 ---
 name: game-craft
-description: Engineering and feel discipline for 2D and 3D games (Canvas 2D, Phaser, PixiJS, Three.js/WebGL, Godot): decoupled testable simulation, fixed timestep, game feel, asset manifests, and live verification.
+description: "Engineering and feel discipline for 2D and 3D games (Canvas 2D, Phaser, PixiJS, Three.js/WebGL, Godot): decoupled testable simulation, fixed timestep, game feel, asset manifests, and live verification."
 disable-model-invocation: true
 ---
 

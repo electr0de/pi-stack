@@ -631,3 +631,30 @@ describe("Compact Small-Task Workflow, Ideation, Judge Escalations & Lazy Creati
     }
   });
 });
+
+import * as fsFm from "node:fs";
+import * as pathFm from "node:path";
+import { fileURLToPath as fileURLToPathFm } from "node:url";
+
+describe("bundled skill/agent frontmatter is valid YAML-safe", () => {
+  test("single-line description values containing ': ' are quoted", () => {
+    const root = pathFm.resolve(pathFm.dirname(fileURLToPathFm(import.meta.url)), "..", "config");
+    const files = [];
+    for (const dir of ["skills", "agents"]) {
+      const base = pathFm.join(root, dir);
+      for (const entry of fsFm.readdirSync(base, { withFileTypes: true })) {
+        if (entry.isDirectory()) files.push(pathFm.join(base, entry.name, "SKILL.md"));
+        else if (entry.name.endsWith(".md")) files.push(pathFm.join(base, entry.name));
+      }
+    }
+    for (const f of files) {
+      if (!fsFm.existsSync(f)) continue;
+      const fm = fsFm.readFileSync(f, "utf8").split(/^---\s*$/m)[1] || "";
+      const m = fm.match(/^description:\s*(.+)$/m);
+      if (!m) continue;
+      const v = m[1].trim();
+      if (/^["'>|]/.test(v)) continue;
+      assert.ok(!/:\s/.test(v), `${f}: unquoted description contains ': ' (breaks YAML)`);
+    }
+  });
+});
