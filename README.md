@@ -120,7 +120,7 @@ You can also change this live inside Pi without editing JSON:
 
 `install.sh` never overwrites your model, compaction, or per-role thinking settings. On 1M-context fast models (e.g., `deepseek-v4.1-flash`), two optional tweaks in your own `~/.pi/agent/` cut long-session cached-token volume and reviewer latency without lowering quality on core coding or `red-team` passes:
 
-1. **Keep active compaction context around ~120k–140k (`~/.pi/agent/settings.json`):** For a 1,000,000-token context window, setting `compaction.modelOverrides["<provider>/<model>"].reserveTokens` to `860000` (with `keepRecentTokens: 24576`) prevents main context from ballooning to 300k+ and shrinks idle cache-miss blasts.
+1. **Keep active compaction context around ~300k (`~/.pi/agent/settings.json`):** For a 1,000,000-token context window, setting `compaction.modelOverrides["<provider>/<model>"].reserveTokens` to `700000` (with `keepRecentTokens: 32768`) lets medium tasks finish without repeated compaction cache-busts while still capping idle cache-miss blasts and long-session `cacheRead` growth. *(For providers with pricier `cacheRead`, lower the cap further, e.g., `reserveTokens: 800000`–`860000`.)*
 2. **Lower thinking effort on lightweight checklist reviewers (`~/.pi/agent/agents/spec-reviewer.md`):** Pin `model: <provider>/<model>:medium` (or `:low`) in `spec-reviewer.md` frontmatter while keeping `high` on the orchestrator, `implementer`, and `red-team`. `./install.sh --upgrade` preserves your pinned `model:` and any custom `tools:` automatically.
 
 ## Health Check
