@@ -23,6 +23,7 @@ export interface RepoContract {
   forbidsCommits: boolean;
   forbidsPlanFilesInRepo: boolean;
   forbidsUnsolicitedTests: boolean;
+  mandatesIssueComments?: boolean;
   mandatorySkills: string[];
   planningArtifactHint: string;
   summaryBullets: string[];
@@ -371,6 +372,10 @@ export function extractDeterministicRepoContract(
     /\b(?:don'?t|do\s+not|never)\s+add\s+(?:other|new|extra|unsolicited|additional)\s+tests?\b/i.test(text) ||
     /\bno\s+unsolicited\s+tests?\b/i.test(text);
 
+  const mandatesIssueComments =
+    /\bcomment\s+on\s+(?:the\s+)?(?:github\s+)?issues?\b/i.test(text) ||
+    /\bgh\s+issue\s+comment\b/i.test(text);
+
   let planningArtifactHint = "";
   if (/\b(?:gh\s+issue|github\s+issues?)\b/i.test(text)) {
     planningArtifactHint = "GitHub issues";
@@ -411,6 +416,7 @@ export function extractDeterministicRepoContract(
     forbidsCommits,
     forbidsPlanFilesInRepo,
     forbidsUnsolicitedTests,
+    mandatesIssueComments,
     mandatorySkills,
     planningArtifactHint,
     summaryBullets,
@@ -626,9 +632,9 @@ export function discoverRepoProfile(cwd: string): RepoProfile {
       instructionChunks.push(content.trim());
     }
   }
-  const agentsNotesFull = instructionChunks.join("\n\n").slice(0, 16384);
+  const agentsNotesFull = instructionChunks.join("\n\n").slice(0, 24576);
   const agentsHash = agentsNotesFull
-    ? crypto.createHash("sha256").update(agentsNotesFull).digest("hex").slice(0, 16)
+    ? `v2:${crypto.createHash("sha256").update(agentsNotesFull).digest("hex").slice(0, 16)}`
     : "";
   const { projectSkills, installedSkills } = discoverInstalledSkills(root);
   const projectAgents = discoverProjectAgents(root);
@@ -732,6 +738,7 @@ export function loadLearnedProfile(
             forbidsCommits: Boolean(savedContract.forbidsCommits),
             forbidsPlanFilesInRepo: Boolean(savedContract.forbidsPlanFilesInRepo),
             forbidsUnsolicitedTests: Boolean(savedContract.forbidsUnsolicitedTests),
+            mandatesIssueComments: Boolean(savedContract.mandatesIssueComments),
             mandatorySkills: Array.isArray(savedContract.mandatorySkills)
               ? savedContract.mandatorySkills.filter((x: unknown): x is string => typeof x === "string")
               : [],

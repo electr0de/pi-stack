@@ -50,6 +50,13 @@ import {
 } from "./lib/decision-judge.ts";
 import { describeActiveImageProvider } from "./lib/creative-assets.ts";
 import {
+  buildCleanHandoffText,
+  compileTaskContract,
+  isGitHubIssueCommentCommand,
+  renderTaskContract,
+  type TaskContract,
+} from "./lib/task-contract.ts";
+import {
   classifyMutationKind,
   extractSubagentExecutionTrace,
   formatTddTraceSummary,
@@ -132,6 +139,17 @@ export interface WorkflowGateState {
   browserInteractionSinceNav?: boolean;
   readCountBeforeTriage?: number;
   triageReminded?: boolean;
+  userConstraintTexts?: string[];
+  resolvedConflictChoices?: Record<string, "user" | "repo">;
+  discoveredPaths?: string[];
+  taskContract?: TaskContract;
+  handoff?: {
+    enabled: boolean;
+    active: boolean;
+    pendingCapture: boolean;
+    cutAtMessageCount: number;
+    summary: string;
+  };
 }
 
 export type ReadinessGapKind =
@@ -327,6 +345,16 @@ export function createInitialState(sessionId?: string): WorkflowGateState {
     planCompletedIndices: [],
     readCountBeforeTriage: 0,
     triageReminded: false,
+    userConstraintTexts: [],
+    resolvedConflictChoices: {},
+    discoveredPaths: [],
+    handoff: {
+      enabled: true,
+      active: false,
+      pendingCapture: false,
+      cutAtMessageCount: 0,
+      summary: "",
+    },
   };
 }
 
@@ -467,6 +495,39 @@ export function normalizeState(raw: unknown): WorkflowGateState | undefined {
   }
   if (typeof obj.lastBrowserTitle === "string" && obj.lastBrowserTitle.trim()) {
     base.lastBrowserTitle = obj.lastBrowserTitle.trim().slice(0, 200);
+  }
+  if (Array.isArray(obj.userConstraintTexts)) {
+    base.userConstraintTexts = obj.userConstraintTexts
+      .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      .slice(-20);
+  }
+  if (obj.resolvedConflictChoices && typeof obj.resolvedConflictChoices === "object" && !Array.isArray(obj.resolvedConflictChoices)) {
+    const clean: Record<string, "user" | "repo"> = {};
+    for (const [k, v] of Object.entries(obj.resolvedConflictChoices as Record<string, unknown>)) {
+      if (v === "user" || v === "repo") clean[k] = v;
+    }
+    base.resolvedConflictChoices = clean;
+  }
+  if (Array.isArray(obj.discoveredPaths)) {
+    base.discoveredPaths = obj.discoveredPaths
+      .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      .slice(0, 15);
+  }
+  if (obj.taskContract && typeof obj.taskContract === "object" && (obj.taskContract as any).version === 1) {
+    base.taskContract = obj.taskContract as TaskContract;
+  }
+  if (obj.handoff && typeof obj.handoff === "object") {
+    const h = obj.handoff as Record<string, unknown>;
+    base.handoff = {
+      enabled: h.enabled !== false,
+      active: Boolean(h.active),
+      pendingCapture: Boolean(h.pendingCapture),
+      cutAtMessageCount:
+        typeof h.cutAtMessageCount === "number" && Number.isInteger(h.cutAtMessageCount) && h.cutAtMessageCount >= 0
+          ? h.cutAtMessageCount
+          : 0,
+      summary: typeof h.summary === "string" ? h.summary : "",
+    };
   }
 
   if (
@@ -1569,9 +1630,80 @@ export class WorkflowGate {
     return this.state.currentPhase !== null || this.state.codeEdited || Boolean(this.state.triage);
   }
 
-  reset(sessionId?: string): void {
+  reset(sessionId?: string, opts?: { preserveConstraints?: boolean }): void {
     const keepSession = sessionId ?? this.state.sessionId;
+    const keepConstraints = opts?.preserveConstraints ? [...(this.state.userConstraintTexts ?? [])] : [];
+    const keepResolved = opts?.preserveConstraints ? { ...(this.state.resolvedConflictChoices ?? {}) } : {};
+    const keepHandoffEnabled = this.state.handoff?.enabled !== false;
     this.state = createInitialState(keepSession);
+    this.state.userConstraintTexts = keepConstraints;
+    this.state.resolvedConflictChoices = keepResolved;
+    if (this.state.handoff) this.state.handoff.enabled = keepHandoffEnabled;
+  }
+
+  recordUserConstraintText(text: string): boolean {
+    const clean = String(text || "").trim();
+    if (!clean) return false;
+    const list = (this.state.userConstraintTexts ??= []);
+    if (list.includes(clean)) return false;
+    list.push(clean.slice(0, 2000));
+    if (list.length > 20) list.splice(0, list.length - 20);
+    return true;
+  }
+
+  recordDiscoveredPath(rawPath: string, repoRoot: string): boolean {
+    if (!rawPath || typeof rawPath !== "string") return false;
+    const norm = rawPath.trim();
+    if (!norm) return false;
+    let rel = norm;
+    try {
+      if (path.isAbsolute(norm) && repoRoot) {
+        const computed = path.relative(repoRoot, norm);
+        if (computed && !computed.startsWith("..")) rel = computed;
+        else return false;
+      }
+    } catch {
+      return false;
+    }
+    const clean = rel.replace(/\\/g, "/");
+    if (!clean || clean.includes("node_modules/") || clean.includes(".git/")) return false;
+    const list = (this.state.discoveredPaths ??= []);
+    if (list.includes(clean)) return false;
+    list.push(clean);
+    if (list.length > 15) list.splice(0, list.length - 15);
+    return true;
+  }
+
+  syncTaskContract(repoContract?: RepoContract, nowIso?: string): TaskContract {
+    const contract = compileTaskContract({
+      repoContract,
+      userTexts: this.state.userConstraintTexts ?? [],
+      workflowTier: this.state.workflowTier,
+      needsRedTeam: this.state.triage?.needsRedTeam,
+      verifyMethod: this.state.triage?.verifyMethod,
+      testCommand: this.state.triage?.testCommand,
+      discoveredPaths: this.state.discoveredPaths ?? [],
+      existingContract: this.state.taskContract,
+      resolvedConflictChoices: this.state.resolvedConflictChoices ?? {},
+      nowIso,
+    });
+    this.state.taskContract = contract;
+    return contract;
+  }
+
+  queueCleanHandoffIfEligible(): boolean {
+    const h = (this.state.handoff ??= {
+      enabled: true,
+      active: false,
+      pendingCapture: false,
+      cutAtMessageCount: 0,
+      summary: "",
+    });
+    if (!h.enabled || h.active || h.pendingCapture) return false;
+    if (this.state.workflowTier !== "full") return false;
+    if (!this.state.planApproved) return false;
+    h.pendingCapture = true;
+    return true;
   }
 
   recordLoadedSkill(skillName: string): boolean {
@@ -1689,7 +1821,7 @@ export class WorkflowGate {
     ) {
       const keepSession = this.state.sessionId;
       const keepLoadedSkills = [...this.state.loadedSkills];
-      this.reset(keepSession);
+      this.reset(keepSession, { preserveConstraints: true });
       this.state.loadedSkills = keepLoadedSkills;
     }
     const prev = this.state.triage;
@@ -2781,17 +2913,39 @@ export class WorkflowGate {
       repoContract?: RepoContract;
     },
   ): {
-    gate: "verify" | "ui" | "review" | "incomplete_tasks" | "forbids_commits" | "skills";
+    gate: "verify" | "ui" | "review" | "incomplete_tasks" | "forbids_commits" | "forbids_push" | "forbids_issue_comments" | "skills";
     reason: string;
   } | null {
+    if (
+      this.state.taskContract?.policies.issueComments.value === "forbid" &&
+      isGitHubIssueCommentCommand(command)
+    ) {
+      return {
+        gate: "forbids_issue_comments",
+        reason:
+          "⚠️ WORKFLOW GATE [GITHUB COMMENTS PAUSED]: Blocked `gh issue/pr comment` per the active Task Contract (user asked to keep work local / off GitHub). Run `/workflow-contract` to inspect.",
+      };
+    }
+
     const gateAction = detectGitGateAction(command);
     if (!gateAction) return null;
 
-    if (gateAction === "commit" && opts?.forbidsCommits) {
+    if (gateAction === "push" && this.state.taskContract?.policies.push.value === "forbid") {
+      return {
+        gate: "forbids_push",
+        reason:
+          "⚠️ WORKFLOW GATE [PUSH FORBIDDEN]: Blocked `git push` per the active Task Contract (user/repo forbids pushing). Run `/workflow-contract` to inspect.",
+      };
+    }
+
+    if (
+      gateAction === "commit" &&
+      (opts?.forbidsCommits || this.state.taskContract?.policies.commits.value === "forbid")
+    ) {
       return {
         gate: "forbids_commits",
         reason:
-          "⚠️ WORKFLOW GATE [COMMITS FORBIDDEN]: Blocked `git commit` because repo AGENTS.md forbids committing changes unless explicitly requested by the user.",
+          "⚠️ WORKFLOW GATE [COMMITS FORBIDDEN]: Blocked `git commit` because the active Task Contract (User / repo AGENTS.md) forbids committing changes unless explicitly requested.",
       };
     }
 
@@ -3081,11 +3235,14 @@ export class WorkflowGate {
           this.state.triage?.testCommand ||
           opts?.repoProfile?.discoveredTestCommands?.[0] ||
           "your test suite";
-        if (effectiveContract?.forbidsUnsolicitedTests) {
+        if (
+          effectiveContract?.forbidsUnsolicitedTests ||
+          this.state.taskContract?.policies.tests.value === "existing_only"
+        ) {
           return {
             gate: "tdd",
             reason:
-              `⚠️ WORKFLOW GATE [BASELINE TEST REQUIRED]: Blocked editing logic file \`${rel}\` before running existing tests. Repo AGENTS.md forbids adding unsolicited test files — run \`${cmd}\` via native bash as a baseline first.`,
+              `⚠️ WORKFLOW GATE [BASELINE TEST REQUIRED]: Blocked editing logic file \`${rel}\` before running existing tests. Task Contract (repo AGENTS.md / user) forbids adding unsolicited test files — run \`${cmd}\` via native bash as a baseline first.`,
           };
         }
         return {
@@ -4096,8 +4253,12 @@ export function buildPhaseBriefing(
         );
       } else {
         const verb = state.needsRedTeamRerun ? "Re-dispatch" : "Dispatch";
+        const verbatimBlock =
+          state.taskContract && state.taskContract.userConstraints.length > 0
+            ? `\n  Include these verbatim user constraints:\n${state.taskContract.userConstraints.map((c) => `  - "${c}"`).join("\n")}`
+            : "";
         lines.push(
-          `- ${verb} \`subagent({ agent: "red-team", task: "...", cwd: "..." })\` scoped to your diff and direct caller/callee boundaries — include the **verbatim user requirements/qualifiers** (never paraphrase away constraints) and changed file list. If \`Verdict: BLOCK\`, fix all \`CRITICAL\`/\`HIGH\` findings (optional \`MEDIUM\` items may be fixed if trivial or reported), re-verify, then re-dispatch \`red-team\` against the fixes. If \`Verdict: PASS\` (even with optional \`MEDIUM\` notes), report them to the user and stop — do not trigger an unrequested edit→re-review loop.`,
+          `- ${verb} \`subagent({ agent: "red-team", task: "...", cwd: "..." })\` scoped to your diff and direct caller/callee boundaries — include the **verbatim user requirements/qualifiers** (never paraphrase away constraints) and changed file list.${verbatimBlock} If \`Verdict: BLOCK\`, fix all \`CRITICAL\`/\`HIGH\` findings (optional \`MEDIUM\` items may be fixed if trivial or reported), re-verify, then re-dispatch \`red-team\` against the fixes. If \`Verdict: PASS\` (even with optional \`MEDIUM\` notes), report them to the user and stop — do not trigger an unrequested edit→re-review loop.`,
         );
       }
     } else {
@@ -4318,8 +4479,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     opts?: { abandonedCodeEdited?: boolean },
   ) => {
     const keepSkills = [...gate.state.loadedSkills];
-    gate.reset(currentSessionId);
+    gate.reset(currentSessionId, { preserveConstraints: true });
     gate.state.loadedSkills = keepSkills;
+    gate.recordUserConstraintText(newPrompt);
     initialTaskPrompt = newPrompt;
     lastUserPrompt = newPrompt;
     activeRedirection = "";
@@ -4371,6 +4533,88 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     }
     return { resolved: false };
   };
+
+  const resolveContractConflicts = async (ctx: any, repoContract: RepoContract): Promise<string> => {
+    const contract = gate.syncTaskContract(repoContract);
+    if (contract.conflicts.length === 0) return "";
+    const notes: string[] = [];
+    for (const conflict of contract.conflicts) {
+      if (ctx?.hasUI && typeof ctx?.ui?.select === "function") {
+        const userOpt = `Follow my instruction: ${conflict.userValue} (Recommended)`;
+        const repoOpt = `Follow repo AGENTS.md: ${conflict.repoValue}`;
+        const picked = await ctx.ui.select(
+          `Conflict detected — ${conflict.summary}\nYour note: "${conflict.userExcerpt}"`,
+          [userOpt, repoOpt],
+        );
+        const choice: "user" | "repo" = picked === repoOpt ? "repo" : "user";
+        gate.state.resolvedConflictChoices = {
+          ...(gate.state.resolvedConflictChoices ?? {}),
+          [conflict.key]: choice,
+        };
+        notes.push(`Resolved conflict (${conflict.axis}): following **${choice}** rule.`);
+      } else {
+        // Non-interactive (-p): User explicit constraint wins over AGENTS.md by precedence rule.
+        gate.state.resolvedConflictChoices = {
+          ...(gate.state.resolvedConflictChoices ?? {}),
+          [conflict.key]: "user",
+        };
+        notes.push(`Resolved conflict (${conflict.axis}): defaulting to **user** instruction over AGENTS.md.`);
+      }
+    }
+    gate.syncTaskContract(repoContract);
+    persistAndSync(ctx);
+    return notes.join("\n");
+  };
+
+  // Automated clean phase handoff (zero manual /handoff command): at full-tier plan approval,
+  // slice noisy pre-approval brainstorming chatter out of the model's context while preserving
+  // the user's visible TUI scrollback, session file, and /resume history.
+  pi.on("context", async (event: any, ctx: any) => {
+    const msgs: any[] = Array.isArray(event?.messages) ? event.messages : [];
+    const h = gate.state.handoff;
+    if (!h || !h.enabled) return;
+
+    if (h.pendingCapture && gate.state.planApproved && gate.state.workflowTier === "full") {
+      const contract = gate.syncTaskContract(getActiveRepoContract());
+      const planPath = gate.state.artifacts.plan;
+      const planInfo = planPath ? summarizePlanFile(planPath, cwd) : { summary: "" };
+      h.summary = buildCleanHandoffText(contract, {
+        designPath: gate.state.artifacts.brainstorm,
+        planPath,
+        planSummary: planInfo.summary,
+        keyPaths: gate.state.discoveredPaths ?? [],
+      });
+      h.cutAtMessageCount = msgs.length;
+      h.pendingCapture = false;
+      h.active = msgs.length >= 4;
+      persistAndSync(ctx);
+    }
+
+    if (!h.active) return;
+
+    // Safety guard: if compaction or tree jump shortened history, deactivate cleanly and re-pin contract!
+    if (msgs.length < h.cutAtMessageCount) {
+      h.active = false;
+      h.pendingCapture = false;
+      const contract = gate.syncTaskContract(getActiveRepoContract());
+      gate.state.pendingPhaseBriefing = [
+        gate.state.pendingPhaseBriefing,
+        renderTaskContract(contract),
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      persistAndSync(ctx);
+      return;
+    }
+
+    const tail = msgs.slice(h.cutAtMessageCount);
+    const handoffMsg = {
+      role: "user",
+      content: [{ type: "text", text: h.summary }],
+      timestamp: Date.now(),
+    };
+    return { messages: [handoffMsg, ...tail] };
+  });
 
   // Inject pi-stack's static operating contract via Pi's native before_agent_start hook so
   // ~/.pi/agent/AGENTS.md and ~/.pi/agent/APPEND_SYSTEM.md stay 100% user-owned (and subagents
@@ -4546,6 +4790,10 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     lastUserPrompt = text;
 
     const activeContract = getActiveRepoContract();
+    if (gate.recordUserConstraintText(text)) {
+      gate.syncTaskContract(activeContract);
+      persistAndSync(ctx);
+    }
     if (!gate.isAwaitingApproval()) {
       if (gate.onInput(text, { forbidsPlanFilesInRepo: activeContract.forbidsPlanFilesInRepo })) {
         persistAndSync(ctx);
@@ -4578,13 +4826,17 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
               repoContract: activeContract,
             });
           } else if (verdict.intent === "approve_plan" || verdict.intent === "skip_plan_and_code") {
-            gate.state.pendingPhaseBriefing = buildPhaseBriefing("execute", gate.state, {
+            gate.syncTaskContract(activeContract);
+            gate.queueCleanHandoffIfEligible();
+            const conflictNote = await resolveContractConflicts(ctx, activeContract);
+            const execBriefing = buildPhaseBriefing("execute", gate.state, {
               cwd,
               repoProfile,
               repoContract: activeContract,
               currentBranch: getCurrentGitBranch(cwd),
               chromeAvailable: hasChromeToolsInstalled(),
             });
+            gate.state.pendingPhaseBriefing = [conflictNote, execBriefing].filter(Boolean).join("\n\n");
           }
           persistAndSync(ctx);
         }
@@ -4598,13 +4850,17 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     const wasBrainstormApproved = gate.state.brainstormApproved;
     if (gate.onInput(text, { forbidsPlanFilesInRepo: activeContract.forbidsPlanFilesInRepo })) {
       if (!wasPlanApproved && gate.state.planApproved) {
-        gate.state.pendingPhaseBriefing = buildPhaseBriefing("execute", gate.state, {
+        gate.syncTaskContract(activeContract);
+        gate.queueCleanHandoffIfEligible();
+        const conflictNote = await resolveContractConflicts(ctx, activeContract);
+        const execBriefing = buildPhaseBriefing("execute", gate.state, {
           cwd,
           repoProfile,
           repoContract: activeContract,
           currentBranch: getCurrentGitBranch(cwd),
           chromeAvailable: hasChromeToolsInstalled(),
         });
+        gate.state.pendingPhaseBriefing = [conflictNote, execBriefing].filter(Boolean).join("\n\n");
       } else if (!wasBrainstormApproved && gate.state.brainstormApproved && gate.state.artifacts.brainstorm && !gate.state.artifacts.plan) {
         gate.state.pendingPhaseBriefing = buildPhaseBriefing("plan", gate.state, {
           cwd,
@@ -4665,9 +4921,12 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       // clear prior task state cleanly while preserving loaded skills for this session.
       if (params.action === "triage" && (!gate.state.codeEdited || gate.state.phases.finish === "complete")) {
         const keepSkills = [...gate.state.loadedSkills];
-        gate.reset(currentSessionId);
+        gate.reset(currentSessionId, { preserveConstraints: true });
         gate.state.loadedSkills = keepSkills;
-        if (lastUserPrompt) initialTaskPrompt = lastUserPrompt;
+        if (lastUserPrompt) {
+          initialTaskPrompt = lastUserPrompt;
+          gate.recordUserConstraintText(lastUserPrompt);
+        }
         activeRedirection = "";
       }
 
@@ -4848,6 +5107,8 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         }
       }
 
+      const conflictNote = await resolveContractConflicts(ctx, repoContract);
+      const compiledContract = gate.state.taskContract;
       persistAndSync(ctx);
 
       // Phase-Aware Just-In-Time Briefing: emit ONLY instructions legal for the phase opening right now!
@@ -4858,6 +5119,16 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
       const lines: string[] = [
         `Triage accepted (${decision.kind}${tierTag}${judge.modelUsed ? ` · judged by ${judge.modelUsed}` : ""}).`,
       ];
+      if (conflictNote) lines.push(conflictNote);
+      if (
+        compiledContract &&
+        (compiledContract.userConstraints.length > 0 ||
+          compiledContract.policies.issueComments.value === "forbid" ||
+          compiledContract.policies.push.value === "forbid" ||
+          compiledContract.policies.tests.value === "existing_only")
+      ) {
+        lines.push("", renderTaskContract(compiledContract));
+      }
       const hadAbandoned = abandonedPriorCodeWarning;
       abandonedPriorCodeWarning = false;
 
@@ -5005,6 +5276,13 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         }
       }
 
+      // Always capture custom ask_user answers verbatim into the Task Contract
+      const activeContractForAsk = getActiveRepoContract();
+      if (gate.recordUserConstraintText(answer)) {
+        gate.syncTaskContract(activeContractForAsk);
+        persistAndSync(ctx);
+      }
+
       // If awaiting approval, let Micro-Critic #2 classify whether this ask_user answer approved the plan/design or requested revisions!
       let gateNote = "";
       const hasDesignDoc = Boolean(gate.state.artifacts.brainstorm);
@@ -5026,14 +5304,17 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
           const changed = gate.applyApprovalIntent(verdict.intent, verdict.executionMode);
           if (changed) persistAndSync(ctx);
           if (verdict.intent === "approve_plan" || verdict.intent === "skip_plan_and_code") {
+            gate.syncTaskContract(activeContractForAsk);
+            gate.queueCleanHandoffIfEligible();
+            const conflictNote = await resolveContractConflicts(ctx, activeContractForAsk);
             const execBriefing = buildPhaseBriefing("execute", gate.state, {
               cwd,
               repoProfile,
-              repoContract: getActiveRepoContract(),
+              repoContract: activeContractForAsk,
               currentBranch: getCurrentGitBranch(cwd),
               chromeAvailable: hasChromeToolsInstalled(),
             });
-            gateNote = `\n\n${execBriefing}`;
+            gateNote = `\n\n${[conflictNote, execBriefing].filter(Boolean).join("\n\n")}`;
           } else if (verdict.intent === "approve_design_only") {
             const planBriefing = buildPhaseBriefing("plan", gate.state, {
               cwd,
@@ -5474,7 +5755,9 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
     const text = extractText(event.content as any);
 
     if (toolName === "read" || toolName === "hashline_read") {
-      const readRes = gate.onSkillRead(String(input.path ?? ""), {
+      const readPath = String(input.path ?? "");
+      const pathRecorded = !isError && gate.recordDiscoveredPath(readPath, cwd);
+      const readRes = gate.onSkillRead(readPath, {
         chromeAvailable: hasChromeToolsInstalled(),
         repoProfile,
         cwd,
@@ -5495,7 +5778,7 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         }
       }
 
-      if (readRes.changed || readReminderChanged) {
+      if (readRes.changed || readReminderChanged || pathRecorded) {
         persistAndSync(ctx);
       }
       if (warnings.length > 0) {
@@ -6145,6 +6428,47 @@ export default function workflowGateExtension(pi: ExtensionAPI) {
         `nonUi=[${learnedProfile.nonUiPaths.join(", ")}]`,
       ].join(" | ");
       ctx?.ui?.notify?.(msg, "info");
+    },
+  });
+
+  pi.registerCommand("workflow-contract", {
+    description: "Show the live compiled Task Contract (User > Repo AGENTS.md > Defaults)",
+    handler: async (_args, ctx) => {
+      const contract = gate.syncTaskContract(getActiveRepoContract());
+      persistAndSync(ctx);
+      ctx?.ui?.notify?.(renderTaskContract(contract), "info");
+    },
+  });
+
+  pi.registerCommand("workflow-handoff", {
+    description: "Toggle automated clean phase handoff at full-tier plan approval: /workflow-handoff [on|off|status]",
+    handler: async (args, ctx) => {
+      const sub = (args.trim() || "status").toLowerCase();
+      const h = (gate.state.handoff ??= {
+        enabled: true,
+        active: false,
+        pendingCapture: false,
+        cutAtMessageCount: 0,
+        summary: "",
+      });
+      if (sub === "on") {
+        h.enabled = true;
+        persistAndSync(ctx);
+        ctx?.ui?.notify?.("Automated clean phase handoff enabled.", "info");
+        return;
+      }
+      if (sub === "off") {
+        h.enabled = false;
+        h.active = false;
+        h.pendingCapture = false;
+        persistAndSync(ctx);
+        ctx?.ui?.notify?.("Automated clean phase handoff disabled.", "info");
+        return;
+      }
+      ctx?.ui?.notify?.(
+        `handoff: enabled=${h.enabled} active=${h.active} pendingCapture=${h.pendingCapture} cutAt=${h.cutAtMessageCount}`,
+        "info",
+      );
     },
   });
 }

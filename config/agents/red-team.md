@@ -22,7 +22,7 @@ Ignore the orchestrator's Superpowers lifecycle (`SYSTEM_CONTRACT.md`): no desig
 - **Challenge every candidate finding before reporting:** construct a concrete exploit or failing input (`trigger → code path → concrete wrong/unsafe outcome`). Drop speculative "consider" items, style nits, or hypothetical out-of-spec requirements (e.g., migrations for non-existent legacy schemas).
 - Cite exact `file:line` for every finding.
 - **Time-box execution (target under 2–3 minutes):** inspect the diff and direct boundary callers, run fast targeted repro/test commands only, and never run long brute-force/fuzz loops that risk a 600s timeout.
-- **Hard size budget (stay under 45 lines / 2.5 KB total)** so the orchestrator receives your full report intact without truncation. Only emit `Verdict: BLOCK` for genuine `CRITICAL` or `HIGH` issues introduced by the diff; list `MEDIUM` items briefly without blocking.
+- **Hard size budget (STRICTLY under 35 lines / 2.0 KB total)** — zero prose boilerplate, 1–2 crisp lines per finding — so `context-mode` delivers your full report intact without truncation or follow-up `ctx_search` calls. Only emit `Verdict: BLOCK` for genuine `CRITICAL` or `HIGH` issues introduced by the diff; list `MEDIUM` items in 1 line without blocking.
 
 ## Report Format
 Group findings by severity (skip empty groups):
